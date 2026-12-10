@@ -1,10 +1,13 @@
 #include <extudp_target.h>
-#include "extudp_refresh.h"   // ETH-06: socket and W5100S hardware reset
+#include <extudp_refresh.h>
 #include "mc_text.h"
 #include <Arduino.h>
 #include <atomic>
+#include "ext_queue_core.h"
 
 #include <extudp_functions.h>
+#include "command_functions.h"   // commandAction(): register query
+#include "ext_reg.h"
 #include <loop_functions.h>
 #include <debugconf.h>
 #include "instrument.h"
@@ -13,12 +16,22 @@
 #include "extern_tele_json.h"
 #include "extern_msg_json.h"
 #include "mcp17_bits.h"
-#include "posinfo_timer.h"   // POSINFO_AUTO_MIN_MS gate for the tele beacon (POSINFO-LAG-01)
+#include "posinfo_timer.h"   // POSINFO_AUTO_MIN_MS gate for the tele beacon (D6)
 #include "beacon_rate.h"
 // DR-18 part 2: queueExternAck()'s declaration and its pure JSON builder
 // buildExternAckJson() live in udp_frame.h (see that header for why -- not
 // extudp_functions.h, which is outside the U1 carve's file set).
 #include "udp_frame.h"
+#include "extern_ack_queue.h"   // EXTUDP-STATUS-01: deferred ack rings (D7)
+
+// nRF52 without Ethernet (HAS_NRF_ETH=0, T114/t_echo): there is no socket to
+// open, so the EthernetUDP object and every function touching it compile to
+// empty stubs; bEXTUDP can never be switched on there (see command_functions).
+// If an old settings image still carries the EXTUDP bit, queueExtern() keeps
+// writing the ring, which just wraps over itself: nothing drains or sends it.
+#if defined(NRF52_SERIES) && !HAS_NRF_ETH
+#define EXT_NO_SOCKET 1
+#endif
 
 // PT-01 (native_extern): none of the network transport below (SPI/WiFi/
 // Ethernet headers, the UdpExtern socket object, and every function that
@@ -37,10 +50,10 @@
 #elif defined(ESP32)
   #include <WiFi.h>
   #include <WiFiClient.h>
-#else
+#elif !defined(EXT_NO_SOCKET)
   #include <RAK13800_W5100S.h> // Click to install library: http://librarymanager/All#RAK13800_W5100S
   #include <nrf52/nrf_eth.h>
-  extern NrfETH neth;   // nrf52_main.cpp; ETH-06 reads neth.hasIPaddress
+  extern NrfETH neth;   // nrf52_main.cpp; EXT-PEER-01 reads neth.hasIPaddress
 #endif
 #endif // !NATIVE_BUILD
 
@@ -55,6 +68,7 @@ String str_ip;
 // getExtern() nor handleExternTelemetry() reference them, and IPAddress
 // isn't available without the network headers guarded out above.
 #ifndef NATIVE_BUILD
+#if !defined(EXT_NO_SOCKET)
 IPAddress apip;
 
 #ifdef BOARD_T_ETH_ELITE
@@ -71,6 +85,7 @@ IPAddress apip;
   #define EXT_W5100S_SOCKET 1
   static bool s_extLostByReset = false;
 #endif
+#endif // !EXT_NO_SOCKET
 #endif // !NATIVE_BUILD
 
 unsigned char incomingExtPacket[UDP_TX_BUF_SIZE];  // buffer for incoming packets
@@ -100,6 +115,7 @@ struct externQueueEntry {
 };
 static struct externQueueEntry externQueue[MAX_EXTERN_QUEUE];
 static int externQueueWrite = 0;
+static uint32_t externQueueDropCount = 0;  // F2-14: frames dropped because the ring was full
 
 // Extern JSON UDP
 //
@@ -107,6 +123,93 @@ static int externQueueWrite = 0;
 // and is not part of the getExtern()/handleExternTelemetry() input path this
 // native build tests -- guarded out with it.
 #ifndef NATIVE_BUILD
+#if defined(ESP32)
+#include "lwip/dns.h"
+#include "esp32/mc_dns.h"   // FORMAL-01 IDF #3: dns_gethostbyname in the tcpip thread
+
+// QA-STAB-01: WiFi.hostByName() blocks loopTask for up to 16 s (task WDT is
+// 5 s), so the extern host is asked via lwIP directly and the result arrives
+// by callback; startExternUDP() is called every pass and polls the state.
+// Own instance, not the gateway server's s_dnsSrv in udp_functions.cpp.
+// nRF52 has no resolver: a hostname peer does not start the socket there (see startExternUDP).
+static struct
+{
+  char name[64];
+  IPAddress result;
+  volatile bool pending;
+  volatile bool done;
+} s_extDns = {{0}, IPAddress(0,0,0,0), false, false};
+
+static void extDnsCb(const char *name, const ip_addr_t *ipaddr, void *arg)
+{
+  if(ipaddr != NULL && ipaddr->u_addr.ip4.addr != 0)
+    s_extDns.result = IPAddress(ipaddr->u_addr.ip4.addr);
+  else
+    s_extDns.result = IPAddress(0,0,0,0);
+  s_extDns.pending = false;
+  s_extDns.done = true;
+}
+
+// true: ip holds the resolved address. false: pending or failed, caller
+// returns without latching hasExternIPaddress.
+static bool extDnsResolve(const char *host, IPAddress &ip)
+{
+  static uint32_t last_log = 0;
+  static uint32_t fail_ms = 0;
+  static bool failed = false;
+  uint32_t now = millis();
+
+  if(s_extDns.pending)
+    return false;
+
+  if(s_extDns.done && strncmp(s_extDns.name, host, sizeof(s_extDns.name)) == 0)
+  {
+    s_extDns.done = false;
+    if((uint32_t)s_extDns.result != 0)
+    {
+      failed = false;
+      ip = s_extDns.result;
+      return true;
+    }
+    failed = true;
+    fail_ms = now;
+    Serial.printf("[EXT] DNS lookup of %s failed, will retry\n", host);
+    return false;
+  }
+  s_extDns.done = false;
+
+  if(failed && (uint32_t)(now - fail_ms) < 10000)   // do not hammer the resolver
+    return false;
+
+  snprintf(s_extDns.name, sizeof(s_extDns.name), "%s", host);
+  s_extDns.result = IPAddress(0,0,0,0);
+
+  ip_addr_t addr;
+  err_t err = mcDnsGethostbyname(s_extDns.name, &addr, extDnsCb, NULL);   // IDF #3: runs in the tcpip thread
+  if(err == ERR_OK)
+  {
+    ip = IPAddress(addr.u_addr.ip4.addr);
+    failed = false;
+    return (uint32_t)ip != 0;
+  }
+  if(err == ERR_INPROGRESS)
+  {
+    s_extDns.pending = true;
+    if((uint32_t)(now - last_log) > 30000 || last_log == 0)
+    {
+      Serial.printf("[EXT] resolving %s ...\n", host);
+      last_log = now;
+    }
+    return false;
+  }
+  failed = true;
+  fail_ms = now;
+  Serial.printf("[EXT] DNS lookup of %s failed (err %d), will retry\n", host, (int)err);
+  return false;
+}
+#endif
+
+#if !defined(EXT_NO_SOCKET)
 void startExternUDP()
 {
   #ifdef BOARD_T_ETH_ELITE
@@ -136,6 +239,11 @@ void startExternUDP()
     return;
 
   if(hasExternIPaddress)
+    return;
+
+  // EXT-PEER-01: an empty field ("--extudpip none", or a refused target that was blanked) is no peer: no DNS lookup,
+  // no socket, no latch. Same threshold as the send path and resetExternUDP().
+  if((int)strlen(meshcom_settings.node_extern) <= 7)
     return;
 
   #ifdef BOARD_T_ETH_ELITE
@@ -174,6 +282,24 @@ void startExternUDP()
   // (nrf52_main.cpp:2467 / esp32_main.cpp:4002) tests !hasExternIPaddress on
   // every pass, so leaving the flag clear IS the retry. The log is rate-limited
   // so a node that genuinely has no socket left does not flood the console.
+  // QA-STAB-01: the hostname lookup runs before begin(), so a pending or
+  // failed lookup returns cheaply instead of re-opening the socket each pass.
+  // A literal IP needs no lookup (path below); nRF52 has no resolver, so a
+  // hostname peer is refused there at the address parse below (EXT-PEER-01).
+  #if defined(ESP32)
+  bool extByName = false;
+  if(WiFi.isConnected())
+  {
+    IPAddress extLit;
+    if(!extLit.fromString(meshcom_settings.node_extern))
+    {
+      if(!extDnsResolve(meshcom_settings.node_extern, apip))
+        return;
+      extByName = true;
+    }
+  }
+  #endif
+
   if(UdpExtern.begin(EXTERN_PORT) == 0)
   {
       static uint32_t last_fail_log = 0;
@@ -193,13 +319,23 @@ void startExternUDP()
   #if defined(ESP32)
   if(!WiFi.isConnected())
   {
-    Serial.println("[EXT] no WiFI connection open");
+    // reached on every pass while the link is down (also after a peer refresh): say it every 30 s only
+    static uint32_t last_nowifi_log = 0;
+    static bool first_nowifi = true;
+    uint32_t now = millis();
+    if(first_nowifi || (uint32_t)(now - last_nowifi_log) > 30000)
+    {
+      Serial.println("[EXT] no WiFI connection open");
+      last_nowifi_log = now;
+      first_nowifi = false;
+    }
     return;
   }
 
   Serial.println("WiFI is open");
   
-  if(WiFi.hostByName(meshcom_settings.node_extern, apip) == 1)
+  // Hostname already resolved above (apip); literal IPs take the else path.
+  if(extByName)
   {
     Serial.printf("[EXT] URL:%s to IP:%s\n", meshcom_settings.node_extern, apip.toString().c_str());
     // str_ip feeds the "now sending to IP" line below; it was only set in
@@ -211,7 +347,20 @@ void startExternUDP()
   {
     str_ip = meshcom_settings.node_extern;
 
-    apip.fromString(str_ip);
+    // EXT-PEER-01: the result used to be ignored. A name that is no dotted quad (RAK has no resolver:
+    // "mcapp.local" passes the target check) left apip on the OLD peer and latched, so the node logged
+    // "now sending to IP <name>" and sent to the previous host. Do not latch; said once per target.
+    if(!apip.fromString(str_ip))
+    {
+      static String s_unparsed;
+      if(s_unparsed != str_ip)
+      {
+        s_unparsed = str_ip;
+        Serial.printf("[EXT] target %s is not an IP address and cannot be resolved here -- set --extudpip to a dotted IP\n", str_ip.c_str());
+      }
+      UdpExtern.stop();   // no latch means no RESET later: do not hold a W5100S socket without a reader
+      return;   // hasExternIPaddress stays false
+    }
 
     Serial.printf("[EXT] to IP:%s\n", str_ip.c_str());
   }
@@ -245,6 +394,11 @@ void startExternUDP()
 
   sendExternHeartbeat();
 }
+#else
+void startExternUDP()
+{
+}
+#endif // EXT_NO_SOCKET
 #endif // !NATIVE_BUILD
 
 
@@ -336,6 +490,98 @@ static void handleExternTelemetry(JsonDocument &inputJson)
                meshcom_settings.node_press_alt, meshcom_settings.node_press_asl);
 }
 
+// EXTUDP-STATUS-01 (plan 4.2): one finished JSON datagram to the EXTUDP peer.
+// NATIVE_BUILD has no socket; the host test provides externTestJsonSink() instead.
+#ifdef NATIVE_BUILD
+void externTestJsonSink(const uint8_t *json, uint16_t jlen);
+static void extJsonOut(const uint8_t *json, uint16_t jlen) { externTestJsonSink(json, jlen); }
+#else
+static void sendExternJson(const uint8_t *json, uint16_t jlen);   // Definition weiter unten
+static void extJsonOut(const uint8_t *json, uint16_t jlen) { sendExternJson(json, jlen); }
+#endif
+
+// D7: two single-producer rings of EXTERN_ACK_RING_N slots (radio side = OnRxDone / LoRa
+// task, loop side = main loop), one consumer (externAckFlush(), main loop). A full ring
+// drops and counts, with a console line, never silently.
+static ExternAckSlot s_ackRingRadio[EXTERN_ACK_RING_N];
+static ExternAckSlot s_ackRingLoop[EXTERN_ACK_RING_N];
+static int s_ackWrRadio = 0, s_ackWrLoop = 0;   // producer index, each owned by its task
+static int s_ackRdRadio = 0, s_ackRdLoop = 0;   // consumer index, main loop only
+static uint32_t s_ackDropsRadio = 0, s_ackDropsLoop = 0;   // one counter per ring, each written only by its producer
+
+void externAckMirror(bool fromRadio, uint32_t msg_id, uint8_t status, const char *from, const char *via)
+{
+#if defined(EXT_NO_SOCKET)
+  (void)fromRadio; (void)msg_id; (void)status; (void)from; (void)via;
+  return;   // no socket on this board: a stale stored EXTUDP bit must not fill the rings (nothing drains them)
+#endif
+  if(!bEXTUDP)
+    return;
+
+  bool ok = fromRadio
+    ? externAckEnqueue(s_ackRingRadio, EXTERN_ACK_RING_N, s_ackWrRadio, s_ackDropsRadio, msg_id, status, from, via)
+    : externAckEnqueue(s_ackRingLoop,  EXTERN_ACK_RING_N, s_ackWrLoop,  s_ackDropsLoop,  msg_id, status, from, via);
+
+  if(!ok)
+    Serial.printf("[EXT] %s ack ring full, status %02X for %08X dropped (%u on this ring)\n",
+                  fromRadio ? "radio" : "loop", (unsigned)status, (unsigned)msg_id,
+                  (unsigned)(fromRadio ? s_ackDropsRadio : s_ackDropsLoop));
+}
+
+uint32_t externAckDropsRing(bool radio) { return radio ? s_ackDropsRadio : s_ackDropsLoop; }
+uint32_t externAckDrops() { return s_ackDropsRadio + s_ackDropsLoop; }
+
+static void externAckSendSlot(ExternAckSlot &s)
+{
+  char c_json[160];
+  size_t jlen = buildExternAckJson(c_json, sizeof(c_json), s.msg_id, s.status, s.from, s.via);
+  if(jlen > 0)
+    extJsonOut((const uint8_t *)c_json, (uint16_t)jlen);
+}
+
+// Main loop. A msgid reply (getExtern()) goes out directly, before this runs, so it
+// always precedes a drained ack of the same message.
+// A failed socket write inside the drain resets EXTUDP (extSendDatagram(..., resetOnError=true) ->
+// resetExternUDP() -> externAckDiscard()). A second drain nested inside the first would run on the same
+// ring and the same read index and leave it one slot past the producer's. So a discard requested during a
+// flush only sets a flag; the flush discards once its own drains have returned.
+static bool s_ackFlushing = false;
+static bool s_ackDiscardPending = false;
+
+static void externAckDiscardNow()
+{
+  auto drop = [](ExternAckSlot &) {};
+  externAckDrain(s_ackRingRadio, EXTERN_ACK_RING_N, s_ackRdRadio, drop);
+  externAckDrain(s_ackRingLoop,  EXTERN_ACK_RING_N, s_ackRdLoop,  drop);
+}
+
+void externAckFlush()
+{
+  s_ackFlushing = true;
+  externAckDrain(s_ackRingRadio, EXTERN_ACK_RING_N, s_ackRdRadio, externAckSendSlot);
+  externAckDrain(s_ackRingLoop,  EXTERN_ACK_RING_N, s_ackRdLoop,  externAckSendSlot);
+  s_ackFlushing = false;
+  if(s_ackDiscardPending)
+  {
+    s_ackDiscardPending = false;
+    externAckDiscardNow();
+  }
+}
+
+// Main loop (resetExternUDP()). Consumer-side only: pops and discards what is queued, exactly like a
+// flush that sends nothing. It never writes a producer index, so no lock is needed against the LoRa
+// task; an ack queued concurrently with the reset simply stays for the next flush (it belongs to the
+// new peer). The ring holds at most EXTERN_ACK_RING_N slots, one drain pass empties it.
+void externAckDiscard()
+{
+  if(s_ackFlushing)
+  {
+    s_ackDiscardPending = true;   // called from inside externAckFlush(): discard after its drains
+    return;
+  }
+  externAckDiscardNow();
+}
+
 void getExtern(unsigned char incoming[], int len)
 {
   #ifdef ESP32
@@ -393,6 +639,17 @@ void getExtern(unsigned char incoming[], int len)
     return;
   }
 
+  // Register query {"type":"reg","q":"SN"}: only queued here, run from
+  // extRegTick() after getExtern() has returned (this frame carries the
+  // JsonDocument; commandAction() is deep). Not part of the host test.
+#ifndef NATIVE_BUILD
+  if(msg_type != nullptr && strcmp(msg_type, "reg") == 0)
+  {
+    extRegQuery(inputJson["q"] | (const char *)nullptr);
+    return;
+  }
+#endif
+
 // FIX — Null-Checks einfügen:
   const char* dst = inputJson["dst"];
   const char* msg = inputJson["msg"];
@@ -438,18 +695,52 @@ void getExtern(unsigned char incoming[], int len)
 #ifndef NATIVE_BUILD
   setMsgOrigin(ORIGIN_EXTUDP);
 #endif
-  (void)sendMessage(val, strlen(val));
+  unsigned int newMsgId = 0;
+  int sendRc = sendMessage(val, strlen(val), nullptr, &newMsgId);
 #ifndef NATIVE_BUILD
   setMsgOrigin(ORIGIN_NONE);
 #endif
+
+  // EXTUDP-STATUS-01 (D5): an accepted message gets its msg_id back, with the client's
+  // optional "ref" and the "dst" echoed (both gated in buildExternMsgIdJson()). Refused,
+  // dropped and invalid messages already got their own QRS/QRT/QTA notice.
+  if(sendRc == BP_SEND_OK && newMsgId != 0)
+  {
+    char id_json[120];
+    const char *ref = inputJson["ref"].is<const char*>() ? inputJson["ref"].as<const char*>() : nullptr;
+    size_t idlen = buildExternMsgIdJson(id_json, sizeof(id_json), newMsgId, dst, ref);
+    if(idlen > 0 && bEXTUDP)
+      extJsonOut((const uint8_t *)id_json, (uint16_t)idlen);
+  }
 }
 
 // PT-01: getExternUDP() only reads the UdpExtern socket (guarded above) and
 // hands the datagram to getExtern() below -- not part of what this native
 // build tests, guarded out with the socket it depends on.
 #ifndef NATIVE_BUILD
+#if !defined(EXT_NO_SOCKET)
+// EXT-PEER-01: set from the command/web task, consumed by getExternUDP() (the socket's only user).
+static std::atomic<bool> s_peerRefresh{false};
+
+void extudpRequestPeerRefresh()
+{
+  s_peerRefresh.store(true);
+}
+
 void getExternUDP()
 {
+  // EXT-PEER-01: consumed (cleared) on every pass. This function only runs while EXTUDP is on (callers gate
+  // on bEXTUDP), so a request made while it is off stays set until it is switched on; the first pass then drops
+  // or acts on it, and startExternUDP() reads node_extern fresh, so the leftover is harmless.
+  // mayOpenHere: nRF52 only, and only with Ethernet up -- never socket code on an uninitialised W5100S (N-20).
+  // ESP32 restarts the socket every pass (esp32_main.cpp) and never needs START.
+  #if defined(ESP32) || defined(BOARD_T_ETH_ELITE)
+  const bool mayOpenHere = false;
+  #else
+  const bool mayOpenHere = neth.hasIPaddress;
+  #endif
+  ExtudpRefreshAction refresh = extudp_refresh_decide(s_peerRefresh.exchange(false), bEXTUDP, hasExternIPaddress, mayOpenHere);
+
   #ifdef ESP32
     if(bWIFIAP)
       return;
@@ -458,18 +749,33 @@ void getExternUDP()
   if(!bEXTUDP)
     return;
 
+  // START: socket closed by "--extudpip none" / a refused target; open it now instead of at the 15-minute web tick
+  if(refresh == EXTUDP_REFRESH_START)
+  {
+    startExternUDP();
+    return;
+  }
+
   #ifdef EXT_W5100S_SOCKET
   // ETH-06: the W5100S hardware reset took the socket; open it again once Ethernet has an address,
   // not at the 15-minute web tick (nrf52_main.cpp) -- until then every send path stays gated off.
-  if(extudp_reopen_after_chip_reset(s_extLostByReset, bEXTUDP, hasExternIPaddress, neth.hasIPaddress))
+  if(extudp_reopen_after_chip_reset(s_extLostByReset, bEXTUDP, hasExternIPaddress, mayOpenHere))
   {
-    startExternUDP();   // retried on every pass until it latches; says so once when it does
+    startExternUDP();   // retried on every pass until it latches; says so once when it does (below)
     return;
   }
   #endif
 
   if(!hasExternIPaddress)
     return;
+
+  if(refresh == EXTUDP_REFRESH_RESET)
+  {
+    resetExternUDP();   // closes the socket; reopens (new apip) when EXTUDP is on and node_extern is a peer
+    return;
+  }
+
+  extRegTick();
 
 #ifdef MC_TEST_HOOKS
   // N-20-Soak-Instrumentierung (compile-gated, Produktionsbuilds unberuehrt):
@@ -551,6 +857,15 @@ void getExternUDP()
                   (unsigned)uxTaskGetStackHighWaterMark(NULL), (unsigned long)millis());
   }
 }
+#else
+void getExternUDP()
+{
+}
+
+void extudpRequestPeerRefresh()
+{
+}
+#endif // EXT_NO_SOCKET
 #endif // !NATIVE_BUILD
 
 // PT-01: sendExtern() (and everything below it -- queueExtern(),
@@ -560,6 +875,40 @@ void getExternUDP()
 // it is reachable from getExtern()/handleExternTelemetry(), the inbound
 // parser this native build tests, so it is guarded out with the socket.
 #ifndef NATIVE_BUILD
+#if !defined(EXT_NO_SOCKET)
+// One datagram to the EXTUDP peer. resetOnError=false keeps sendExternNotice()'s
+// historic behaviour (write result ignored, endPacket() always called).
+static bool extSendDatagram(const uint8_t *buf, size_t len, bool resetOnError)
+{
+  UdpExtern.beginPacket(apip , EXTERN_PORT);
+  bool ok = UdpExtern.write(buf, len);
+  if(!ok && resetOnError)
+  {
+    resetExternUDP();
+    return false;
+  }
+  UdpExtern.endPacket();
+  return ok;
+}
+
+// Serial log of an outgoing datagram, printed in two halves for long payloads
+static void extLogOut(const char *tag, const char *buf)
+{
+  if(strlen(buf) < 10)
+  {
+    Serial.printf("%s %s Len: %i\n", tag, buf, strlen(buf));
+  }
+  else
+  {
+    int iklng=strlen(buf) / 2;
+
+    String strKurz = buf;
+
+    Serial.printf("%s %s", tag, strKurz.substring(0, iklng).c_str());
+    Serial.printf("%s Len: %i\n", strKurz.substring(iklng, strlen(buf)).c_str(), strlen(buf));
+  }
+}
+
 void sendExtern(bool bUDP, char *src_type, uint8_t buffer[500], uint16_t buflen, int16_t rssi, int8_t snr)
 {
   (void)bUDP;
@@ -594,7 +943,7 @@ void sendExtern(bool bUDP, char *src_type, uint8_t buffer[500], uint16_t buflen,
   // Reentranz geprueft: alle fuenf Aufrufer von sendExtern() (hier unten in
   // flushExternQueue(), sendMessage() und sendPosition() in
   // loop_functions.cpp (4297 bzw. 4903), je ein
-  // Aufruf in udp_frame_esp32.cpp/udp_frame_nrf52.cpp) laufen auf beiden
+  // Aufruf in udp_frame.cpp) laufen auf beiden
   // Plattformen ausschliesslich im Loop-Task -- NimBLE liefert per Queue an
   // den Loop-Task zu (esp32_main.cpp: "BLE Queue: process data from NimBLE
   // task in Main Loop context"), der Webserver ist ein synchron gepolltes
@@ -633,7 +982,12 @@ void sendExtern(bool bUDP, char *src_type, uint8_t buffer[500], uint16_t buflen,
   // Position
   if(msg_type_b_lora == 0x21)
   {
-    decodeAPRSPOS(aprsmsg.msg_payload, aprspos);
+    // LIVE-FU-02: a payload the decoder rejects is no position -- no "pos" JSON with default 0/0 to the peer
+    if(decodeAPRSPOS(aprsmsg.msg_payload, aprspos) != 0x01)
+    {
+      Serial.printf("[EXT] pos dropped: src;%s;payload is no valid position\n", aprsmsg.msg_source_path);
+      return;
+    }
 
     escape_symbol[0] = aprspos.aprs_symbol;
     if(aprspos.aprs_symbol == 0x5c)
@@ -812,56 +1166,18 @@ void sendExtern(bool bUDP, char *src_type, uint8_t buffer[500], uint16_t buflen,
 
   if(bEXTUDP && hasExternIPaddress && (int)strlen(meshcom_settings.node_extern) > 7)
   {
-    UdpExtern.beginPacket(apip , EXTERN_PORT);
+    extLogOut("[EXT] Out:", c_json);
 
-    if(strlen(c_json) < 10)
-    {
-      Serial.printf("[EXT] Out: %s Len: %i\n", c_json, strlen(c_json));
-    }
-    else
-    {
-      int iklng=strlen(c_json) / 2;
-
-      String strKurz = c_json;
-
-      Serial.printf("[EXT] Out: %s", strKurz.substring(0, iklng).c_str());
-      Serial.printf("%s Len: %i\n", strKurz.substring(iklng, strlen(c_json)).c_str(), strlen(c_json));
-    }
-
-    if (!UdpExtern.write((uint8_t*)c_json, strlen(c_json)))
-    {
-      resetExternUDP();
+    if (!extSendDatagram((uint8_t*)c_json, strlen(c_json), true))
       return;
-    }
-
-    UdpExtern.endPacket();
 
     if((strcmp(src_type, "node") == 0 || strcmp(src_type, "lora") == 0) && strlen(c_tjson) > 0)
     {
       // Telemetrie
-      UdpExtern.beginPacket(apip , EXTERN_PORT);
+      extLogOut("[EXT] Tele-Out:", c_tjson);
 
-      if(strlen(c_tjson) < 10)
-      {
-        Serial.printf("[EXT] Tele-Out: %s Len: %i\n", c_tjson, strlen(c_tjson));
-      }
-      else
-      {
-        int iklng=strlen(c_tjson) / 2;
-
-        String strKurz = c_tjson;
-
-        Serial.printf("[EXT] Tele-Out: %s", strKurz.substring(0, iklng).c_str());
-        Serial.printf("%s Len: %i\n", strKurz.substring(iklng, strlen(c_tjson)).c_str(), strlen(c_tjson));
-      }
-
-      if (!UdpExtern.write((uint8_t*)c_tjson, strlen(c_tjson)))
-      {
-        resetExternUDP();
+      if (!extSendDatagram((uint8_t*)c_tjson, strlen(c_tjson), true))
         return;
-      }
-
-      UdpExtern.endPacket();
     }
   }
   else
@@ -876,22 +1192,35 @@ void sendExtern(bool bUDP, char *src_type, uint8_t buffer[500], uint16_t buflen,
   Serial.printf("[EXT];tx;len;%u;stack_hwm;%u;ms;%lu\n", (unsigned)strlen(c_json),
                 (unsigned)uxTaskGetStackHighWaterMark(NULL), (unsigned long)millis());
 }
+#else
+void sendExtern(bool bUDP, char *src_type, uint8_t buffer[500], uint16_t buflen, int16_t rssi, int8_t snr)
+{
+  (void)bUDP; (void)src_type; (void)buffer; (void)buflen; (void)rssi; (void)snr;
+}
+#endif // EXT_NO_SOCKET
+
+uint32_t externQueueDrops() { return externQueueDropCount; }
 
 void queueExtern(char *src_type, uint8_t buffer[500], uint16_t buflen, int16_t rssi, int8_t snr)
 {
-    struct externQueueEntry *entry = &externQueue[externQueueWrite];
-    if(buflen > sizeof(entry->buffer)) {
+    if(buflen > sizeof(externQueue[0].buffer)) {
         Serial.printf("[EXT] queueExtern: buflen %u > %u, dropped\n",
-                      (unsigned)buflen, (unsigned)sizeof(entry->buffer));
+                      (unsigned)buflen, (unsigned)sizeof(externQueue[0].buffer));
         return;
     }
-    memcpy(entry->buffer, buffer, buflen);
-    entry->buflen = buflen;
-    entry->rssi = rssi;
-    entry->snr = snr;
-    snprintf(entry->src_type, sizeof(entry->src_type), "%s", src_type);
-    entry->used.store(true, std::memory_order_release);
-    externQueueWrite = (externQueueWrite + 1) % MAX_EXTERN_QUEUE;
+    // FORMAL-01 F2-14: busy slot is checked BEFORE it is touched; a full ring
+    // drops and counts the frame (ext_queue_core.h, TLA+ extqueue.tla Fix=check).
+    bool ok = extQueueWrite(externQueue, MAX_EXTERN_QUEUE, externQueueWrite, externQueueDropCount,
+        [&](struct externQueueEntry *entry) {
+            memcpy(entry->buffer, buffer, buflen);
+            entry->buflen = buflen;
+            entry->rssi = rssi;
+            entry->snr = snr;
+            snprintf(entry->src_type, sizeof(entry->src_type), "%s", src_type);
+        });
+    if(!ok)
+        Serial.printf("[EXT] queueExtern: ring full, frame dropped (total %lu)\n",
+                      (unsigned long)externQueueDropCount);
 }
 
 // DR-18 part 2 (docs/ack-wer-hat-quittiert.md §6.3): the outbound ack status
@@ -946,6 +1275,7 @@ void queueExternAck(uint32_t msg_id, uint8_t status, const char *from, const cha
 // bytes first. Same guard order and same write-fails-so-reset pattern as
 // sendExtern()'s send block, so a socket failure on an ack datagram is
 // handled identically to one on a text/position datagram.
+#if !defined(EXT_NO_SOCKET)
 static void sendExternJson(const uint8_t *json, uint16_t jlen)
 {
   #ifdef ESP32
@@ -965,21 +1295,189 @@ static void sendExternJson(const uint8_t *json, uint16_t jlen)
     return;
   }
 
-  UdpExtern.beginPacket(apip, EXTERN_PORT);
-
   Serial.printf("[EXT] Ack-Out: %.*s Len: %u\n", (int)jlen, (const char*)json, (unsigned)jlen);
 
-  if (!UdpExtern.write(json, jlen))
+  extSendDatagram(json, jlen, true);
+}
+#else
+static void sendExternJson(const uint8_t *json, uint16_t jlen)
+{
+  (void)json; (void)jlen;
+}
+#endif // EXT_NO_SOCKET
+
+// ---------------------------------------------------------------------------
+// EXTUDP register query (src/ext_reg.h). Read-only, answered only to the
+// configured node_extern peer (extSendDatagram() -> apip:EXTERN_PORT, never
+// the sender's address), nothing goes over LoRa. The frames are made by the
+// existing BLE builders: extRegTick() runs the console command that builds a
+// register, sendBleJsonRegister() hands each frame to extRegSinkFrame()
+// instead of the BLE ring, which keeps the one whose TYP was asked for,
+// removes secret members (extRegFilter(), denylist by key name) and sends
+// it. A phone never sees these frames, and BLE does not have to be on.
+// ---------------------------------------------------------------------------
+#if !defined(EXT_NO_SOCKET)
+static_assert(BLE_JSON_PAYLOAD_MAX <= EXT_REG_PAYLOAD_MAX, "ext_reg.h reply buffer is sized for BLE_JSON_PAYLOAD_MAX");
+
+static ExtRegLimiter regLimiter = {0, false};
+static char regPendingQ[EXT_REG_NAME_MAX + 2];   // +1 char over the limit so extRegLookup() sees "too long"
+static ExtRegRun regRun_st = {false, -1, 0};     // queued query / "all" run (ext_reg.h); cleared by extRegReset()
+static bool regSinkOn = false;
+static char regWant[EXT_REG_NAME_MAX + 1];
+static bool regEmitted = false;
+// static, not stack: nRF52 loop task has 4 KB (N-22), T-Beam RAM is tight
+static char regReply[EXT_REG_REPLY_MAX];
+
+static bool regPeerReady()
+{
+  #ifdef ESP32
+    if(bWIFIAP)
+      return false;
+  #endif
+  return bEXTUDP && hasExternIPaddress && (int)strlen(meshcom_settings.node_extern) > 7;
+}
+
+static void regLog(const char *what)
+{
+  #if INSTRUMENT_ENABLED
+    Serial.printf("[EXT] reg: %s\n", what);
+  #else
+    if(bLORADEBUG)
+      Serial.printf("[EXT] reg: %s\n", what);
+  #endif
+}
+
+void extRegQuery(const char *q)
+{
+  if(!regPeerReady())
+    return;
+
+  if(!extRegAllow(regLimiter, (uint32_t)millis()))
   {
-    resetExternUDP();
+    regLog("dropped, rate limit 1/s");
     return;
   }
 
-  UdpExtern.endPacket();
+  if(extRegRunBusy(regRun_st))
+  {
+    regLog("dropped, previous query still running");
+    return;
+  }
+
+  snprintf(regPendingQ, sizeof(regPendingQ), "%s", q ? q : "");
+  regRun_st.pending = true;
 }
+
+bool extRegSinkActive()
+{
+  return regSinkOn;
+}
+
+void extRegSinkFrame(const uint8_t *json, uint16_t len)
+{
+  if(!regSinkOn)
+    return;
+
+  char typ[EXT_REG_NAME_MAX + 2];
+  if(!extRegFrameTyp((const char *)json, len, typ, sizeof(typ)) || strcmp(typ, regWant) != 0)
+    return;
+
+  // 0 = not filterable: send nothing rather than the unfiltered text
+  size_t n = extRegFilter((const char *)json, len, regReply, sizeof(regReply), true);
+  if(n == 0)
+  {
+    regLog("frame not filterable, dropped");
+    return;
+  }
+
+  regEmitted = true;
+  if(bLORADEBUG)
+    Serial.printf("[EXT] Reg-Out: %s Len: %u\n", regReply, (unsigned)n);
+  extSendDatagram((const uint8_t *)regReply, n, false);
+}
+
+// Builds register idx through the BLE builder; true if its frame was sent.
+static bool regRun(int idx)
+{
+  char cmd[16];
+
+  snprintf(regWant, sizeof(regWant), "%s", EXT_REG_TABLE[idx].name);
+  snprintf(cmd, sizeof(cmd), "%s", EXT_REG_TABLE[idx].cmd);
+  regEmitted = false;
+  regSinkOn = true;
+  commandAction(cmd, 1, true);   // ble=true builds the frame, rxFromPhone=true keeps the serial print out
+  regSinkOn = false;
+  return regEmitted;
+}
+
+static void regSendJson(size_t n)
+{
+  if(n > 0)
+  {
+    if(bLORADEBUG)
+      Serial.printf("[EXT] Reg-Out: %s Len: %u\n", regReply, (unsigned)n);
+    extSendDatagram((const uint8_t *)regReply, n, false);
+  }
+}
+
+// Forgets a queued query and a running "all" run. resetExternUDP() calls it (--extudp off, a new
+// --extudpip, a failed write): the tick below only runs while EXTUDP is on, so without this a run
+// paused by "off" would go on towards the next peer.
+void extRegReset()
+{
+  extRegRunReset(regRun_st);
+}
+
+// Main loop, via getExternUDP(): one register per call, "all" every 100 ms.
+void extRegTick()
+{
+  if(!regPeerReady())
+  {
+    extRegRunReset(regRun_st);
+    return;
+  }
+
+  if(regRun_st.pending)
+  {
+    regRun_st.pending = false;
+
+    int idx = extRegLookup(regPendingQ);
+
+    if(idx == EXT_REG_UNKNOWN)
+      regSendJson(extRegErrorJson(regReply, sizeof(regReply), "unknown"));
+    else if(idx == EXT_REG_ALL)
+      extRegRunStartAll(regRun_st, (uint32_t)millis());
+    else if(!regRun(idx))
+      regSendJson(extRegErrorJson(regReply, sizeof(regReply), "unavailable"));
+
+    return;
+  }
+
+  int idx = 0;
+  switch(extRegAllStep(regRun_st, (uint32_t)millis(), &idx))
+  {
+    case EXT_REG_STEP_RUN:
+      (void)regRun(idx);   // a register this build/state does not have is skipped
+      break;
+    case EXT_REG_STEP_DONE:
+      regSendJson(extRegDoneJson(regReply, sizeof(regReply)));
+      break;
+    default:
+      break;
+  }
+}
+#else
+void extRegQuery(const char *q) { (void)q; }
+void extRegTick() {}
+void extRegReset() {}
+bool extRegSinkActive() { return false; }
+void extRegSinkFrame(const uint8_t *json, uint16_t len) { (void)json; (void)len; }
+#endif // EXT_NO_SOCKET
 
 void flushExternQueue()
 {
+    externAckFlush();   // EXTUDP-STATUS-01: deferred phone-status mirrors (both rings)
+
     for(int i = 0; i < MAX_EXTERN_QUEUE; i++)
     {
         if(externQueue[i].used.load(std::memory_order_acquire))
@@ -989,7 +1487,7 @@ void flushExternQueue()
             // hier durch, siehe queueExternAck().
             sendExtern(true, externQueue[i].src_type, externQueue[i].buffer,
                        externQueue[i].buflen, externQueue[i].rssi, externQueue[i].snr);
-            externQueue[i].used.store(false, std::memory_order_relaxed);
+            externQueue[i].used.store(false, std::memory_order_release);   // pairs with the writer's acquire (ext_queue_core.h)
         }
     }
 }
@@ -1019,6 +1517,7 @@ void  sendExternHeartbeat()
 // (group, DM call, or "*"), forwarded through from bp_origin_dst /
 // bp_episode_dst in loop_functions.cpp -- see externNoticeJson() for why a
 // DM dst is still safe here.
+#if !defined(EXT_NO_SOCKET)
 void sendExternNotice(const char *text, const char *dst)
 {
   #ifdef ESP32
@@ -1053,13 +1552,22 @@ void sendExternNotice(const char *text, const char *dst)
   if(json_len == 0)
     return;
 
-  UdpExtern.beginPacket(apip, EXTERN_PORT);
-  UdpExtern.write((const uint8_t *)c_json, json_len);
-  UdpExtern.endPacket();
+  extSendDatagram((const uint8_t *)c_json, json_len, false);
 }
+#else
+void sendExternNotice(const char *text, const char *dst)
+{
+  (void)text; (void)dst;
+}
+#endif // EXT_NO_SOCKET
 
+#if !defined(EXT_NO_SOCKET)
 void resetExternUDP()
 {
+  externAckDiscard();   // acks queued for the old peer must not reach the next one
+  // before the bWIFIAP return: "--extudp off" ends up here, and so must a pending register query
+  extRegReset();
+
   #ifdef ESP32
     if(bWIFIAP)
       return;
@@ -1087,9 +1595,19 @@ void externUdpChipReset()
     return;
   UdpExtern = EthernetUDP();   // sockindex back to MAX_SOCK_NUM: the object no longer names a chip socket
   hasExternIPaddress = false;
+  extRegReset();               // a register query in flight has lost its peer, as with resetExternUDP()
   Serial.printf("[EXT];event;chip_reset;socket;dropped;ms;%lu\n", (unsigned long)millis());
   #endif
 }
+#else
+void resetExternUDP()
+{
+}
+
+void externUdpChipReset()
+{
+}
+#endif // EXT_NO_SOCKET
 
 // JSN-01: strEsc() used to live here and hand-escaped '"'/'\\' before handing
 // the string to ArduinoJson, which escapes JSON strings itself on

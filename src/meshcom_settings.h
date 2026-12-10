@@ -128,6 +128,9 @@
     A(char, node_ownms, [20], {0})                                                                       \
     A(char, node_name, [20], {0})                                                                        \
     A(char, node_webpwd, [20], {0})                                                                      \
+    /* #1323: was the public hostname for the web guard (--webhost). Unused since WEB-GUARD-OFF-01   \
+     * (2026-12-02); kept so the flash layout and FLASH_STRUCT_VERSION do not change. */           \
+    A(char, node_webhost, [64], {0})                                                                     \
     A(char, node_ssid, [33], {0})                                                                        \
     A(char, node_pwd, [64], {0})                                                                         \
     M(int, node_analog_pin, 99)                                                                          \
@@ -143,13 +146,14 @@
     M(float, node_specstep, 0.025)                                                                       \
     M(int, node_specsamples, 2048)                                                                       \
     M(float, node_analog_batt_faktor, 0.0) /* persisted on ESP32 only */                                 \
-    M(int, node_wifi_power, 60)                                                                          \
+    M(int, node_wifi_power, 15)                                                                          \
     A(char, node_lora_call, [10], {0x00})                                                                \
     M(float, node_analog_alpha, 0.0)                                                                     \
     M(float, node_analog_slope, MC_PLATFORM_DEFAULT(1.0, 0.0))                                           \
     M(float, node_analog_offset, 0.0)                                                                    \
     M(float, node_analog_atten, 0.0)                                                                     \
     A(char, node_gwsrv, [3], {0x00})                                                                     \
+    A(char, node_gwlab, [48], {0})                                                                       \
     M(float, node_tempi_off, 0.0)                                                                        \
     M(float, node_tempo_off, 0.0)                                                                        \
     M(float, node_shunt, 0.002)                                                                          \
@@ -173,6 +177,15 @@
     A(char, node_pingcall, [10], {0})                                                                    \
     M(int, node_pingmax, 0)                                                                              \
     M(int, node_ethmtu, 1280) /* user MTU 1280..1500, default 1280, --mtu (alias --ethmtu), issues #1183/#1190 */          \
+    M(bool, node_beep, false) /* T114 piezo beeper on/off, --beep */                              \
+    /* NOTIFY-01 unified beeper: alarm 0/1, timeout 10..3600 s, emergency group 0 = none (--beep) */      \
+    M(int, node_beep_alarm, 0)                                                                           \
+    M(int, node_beep_time, 60)                                                                           \
+    M(int, node_beep_emgrp, 0)                                                                           \
+    /* EXTUDP-STATUS-01: transmit INA226 values in the position frame (--ina226 tx), exported */          \
+    M(bool, node_inatx, true)                                                                            \
+    /* RELAY-ORDER-01: relay hold grows with own receiver noise (--relaynoise), exported */              \
+    M(bool, node_relaynoise, true)                                                                       \
     /* ---- runtime state, never persisted ("nicht im Flash" in the old headers) ---- */                 \
     M(int, node_press_alt, 0)                                                                            \
     M(float, node_press_asl, 0)                                                                          \
@@ -209,6 +222,12 @@
     M(int, node_autoupd, MC_PLATFORM_DEFAULT(1, 0))                                                      \
     /* AU-03 (#1187): update channel, 0 prod (icssw-org) / 1 dev (DK5EN); default 0. Persisted. */           \
     M(int, node_updchan, 0)                                                                              \
+    /* AU schedule (src/fw_schedule.h): days after the release 0..7 (default 3), weekday 0 none / 1 Mon .. 7 Sun */ \
+    /* (replaces the delay), install time as minute of day 0..1439 (default 03:00). Persisted. A key missing from */ \
+    /* stored data keeps these defaults. ESP32 acts on them; nRF52 only carries them. Nothing installs by itself. */ \
+    M(int, node_audelay, 3)                                                                              \
+    M(int, node_auday, 0)                                                                                \
+    M(int, node_autime, 180)                                                                             \
     /* gateway registration state (src/gw_reg_runtime.cpp): flag + callsign at entry. Persisted, not exported. */ \
     M(int, node_gwrf, 0)                                                                                 \
     A(char, node_gwrc, [10], {0})
@@ -233,6 +252,13 @@
         A(char, node_aprsispass, [16], {0})                                                          \
         /* GPIO-01 Part B: master switch of --gpio (0 = off, default); levels are never persisted */ \
         M(int, node_gpioctl, 0)                                                                      \
+        /* TBEAM1W-UVLO-01: --lowbattsleep 0/1, low-battery deep sleep (src/batt_uvlo.h). NVS key node_lbsleep; */ \
+        /* the board default (BAT_UVLO_DEFAULT_ON) is seeded in init_flash(). Persisted, not exported. */ \
+        M(int, node_lowbattsleep, 0)                                                                 \
+        /* NOTIFY-01: beeper output pin and LED pin (0 = none), polarity 0 high / 1 low; persisted, not exported */ \
+        M(int, node_beep_pin, 0)                                                                     \
+        M(int, node_beep_led, 0)                                                                     \
+        M(int, node_beep_pol, 0)                                                                     \
         /* runtime: the NTP host in use, recopied from node_ownntp on every connect */              \
         A(char, node_ntp, [40], {0})
 #else
@@ -260,6 +286,8 @@
         M(bool, node_immediate_save, false)                                                          \
         M(bool, node_kbl_sync, true)                                                                 \
         M(bool, node_wifion, true)                                                                   \
+        /* TD-30: BLE advertising intent (header icon / ble on|off); stack stays initialised */    \
+        M(bool, node_bleon, true)                                                                    \
         /* TD-23 backlight: day and night level 1..16 (SYM+B), auto day/night switch */             \
         M(int, node_bl_day, 16)                                                                      \
         M(int, node_bl_night, 4)                                                                     \

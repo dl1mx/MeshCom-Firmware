@@ -1,6 +1,5 @@
-// RM GUI: every request of the page carries `X-MC: 1`. The node refuses state-changing requests
-// (setparam, callfunction, sendmessage, every POST) without it or without a same-host Origin: a foreign
-// web page cannot set a custom header without a CORS preflight, which the node does not answer.
+// RM GUI: every request of the page carries `X-MC: 1`. Since WEB-GUARD-OFF-01 (2026-12-02) the node no
+// longer checks it (no Host, Origin or X-MC rule); the header stays harmless and costs nothing.
 (function(){var f=window.fetch;if(f){window.fetch=function(u,o){o=o||{};var h=new Headers(o.headers||{});h.set('X-MC','1');o.headers=h;return f.call(window,u,o);};}var s=window.XMLHttpRequest&&XMLHttpRequest.prototype.send;if(s){XMLHttpRequest.prototype.send=function(b){try{this.setRequestHeader('X-MC','1');}catch(e){}return s.call(this,b);};}})();
 // these variables will hold the last loaded page name and sender in order to force a refresh
 cpage="info";csender=undefined;
@@ -102,8 +101,15 @@ function callfunction(functionname,functionparameter){fetch("/callfunction/?"+fu
 // CS-03: config restore. Lives here and not in the setup page, because the
 // sub-pages are injected with innerHTML -- a <script> inside them never runs.
 function uploadconfig(){var e=document.getElementById("cfgfile");if(!e||e.files.length==0){alert("choose a config file first");return;}if(!confirm("Restore this configuration and reboot the node?"))return;var r=new FileReader();r.onload=function(){fetch("/config",{method:"POST",headers:{"Content-Type":"application/json"},body:r.result}).then(function(x){return x.text().then(function(t){var m=t.replace(/<[^>]*>/g," ").trim();if(x.ok){alert("config imported: "+m);}else{alert("import failed: "+m);}});}).catch(function(err){alert("upload failed: "+err);});};r.readAsText(e.files[0]);}
-// This function is used to toggle a css class so setup cars can collapse / expand
-function togglecard(element){element.parentElement.classList.toggle("cardopen");}
+// CARDS-JS-BEGIN
+// WEB-CARD-01: collapsible cards open / close; the open ones are kept per browser in localStorage ('mcCards',
+// key "<page>:<card title>") and reopened by mcCardsApply(), which loadPage() calls after every fragment load
+// (a refused or refreshing setvalue() reloads the page and used to close every card).
+function mcCardKey(c){var l=c.querySelector('.cardlabel');return (typeof cpage!=='undefined'?cpage:'')+':'+(l?l.textContent.trim():'');}
+function mcCardsGet(){try{var o=JSON.parse(localStorage.getItem('mcCards')||'{}');return (o&&typeof o==='object')?o:{};}catch(e){return {};}}
+function togglecard(element){var c=element.parentElement;c.classList.toggle("cardopen");var o=mcCardsGet(),k=mcCardKey(c);if(c.classList.contains('cardopen'))o[k]=1;else delete o[k];try{localStorage.setItem('mcCards',JSON.stringify(o));}catch(e){}}
+function mcCardsApply(){var o=mcCardsGet(),cs=document.querySelectorAll('#content_layer .collapsablecard');for(var i=0;i<cs.length;i++){if(o[mcCardKey(cs[i])])cs[i].classList.add('cardopen');}}
+// CARDS-JS-END
 // Remote Admin card of the Settings page (sub_page_setup()): scripts of sub-pages never run, so the logic lives here;
 // loadPage() calls raSt() after the setup fragment is in. Password only in the POST body, never in a URL.
 // RA-JS-BEGIN
@@ -322,7 +328,7 @@ if(pnOn){clearTimeout(pnT);pnT=0;pnPoll();}
 // "No switchable outputs" only when there is neither an LED / MCP pin nor an assignment row; undecided until /pinassign answered once.
 function pnNone(){var e=pnEl('pn_none');if(e)e.hidden=!pnAsgKnown||!pnGpKnown||pnHw||pnAsgAny||pnGpAny;}
 // Pin assignments (GET /pinassign, src/pin_assign_json.h): 1-Wire, button, analog, anemometer. Writes use the same setparam names as the Setup page.
-var pnAsgName={ow:'1-Wire',btn:'Button',an:'Analog',wind:'Anemometer'};
+var pnAsgName={ow:'1-Wire',btn:'Button',an:'Analog',wind:'Anemometer',buz:'Buzzer',bled:'Beep LED'};
 // the "ok" mask is 0x + 16 hex digits (64 bits do not fit a JS number): bit n is digit 17-floor(n/4), bit n%4
 // the button also takes 99 = "no button" (not a bit of the mask): the setter accepts it always
 function pnPinOk(ok,n,id){if(id=='btn'&&n==99)return true;if(typeof ok!='string'||ok.length!=18)return true;if(n<0||n>63)return false;var d=parseInt(ok.charAt(17-(n>>2)),16);return !isNaN(d)&&((d>>(n&3))&1)==1;}
@@ -335,7 +341,7 @@ inp.oninput=function(){inp.setAttribute('data-dirty','1');};
 var note=document.createElement('span'),hint=document.createElement('span'),msg=document.createElement('span');
 hint.id='pn_asg_h_'+f.id;hint.className='font-small';inp.setAttribute('aria-describedby',hint.id);
 msg.setAttribute('role','status');
-var sb=pnBtn('set',function(){
+var sb=pnOkBtn(function(){
 inp.removeAttribute('data-dirty');msg.textContent='';
 var t=inp.value.trim();
 if(!/^[0-9]{1,3}$/.test(t)){msg.textContent='Enter a pin number.';return;}
@@ -344,7 +350,7 @@ if(!pnPinOk(pnAsgOk[f.id],v,f.id)){msg.textContent='Refused by pin policy.';retu
 pnSet(f.param,v,function(m){msg.textContent=m;});
 });
 sb.setAttribute('aria-label','Set the pin of '+(pnAsgName[f.id]||f.id));
-tp.appendChild(inp);tp.appendChild(sb);tn.appendChild(note);tn.appendChild(document.createTextNode(' '));tn.appendChild(hint);tn.appendChild(document.createTextNode(' '));tn.appendChild(msg);
+tp.appendChild(pnInline(inp,sb));tn.appendChild(note);tn.appendChild(document.createTextNode(' '));tn.appendChild(hint);tn.appendChild(document.createTextNode(' '));tn.appendChild(msg);
 tr.appendChild(th);tr.appendChild(tp);tr.appendChild(td);tr.appendChild(te);tr.appendChild(tn);
 pnEl('pn_asg_body').appendChild(tr);
 r=pnAsg[f.id]={inp:inp,sb:sb,def:td,eff:te,note:note,hint:hint};return r;
@@ -365,7 +371,7 @@ r.def.textContent=f.def>=0?f.def:'none';
 r.eff.textContent=f.eff>=0?f.eff:'none';
 r.note.textContent=(f.on?'on':'off')+', '+(f.restart?'a change applies after a restart':'a change applies at once');
 // 0 only where the setter takes it; 99 only for the button
-var h=[];if(pnPinOk(f.ok,0,f.id))h.push(f.id=='wind'?'0 = off':'0 = board default');if(f.id=='btn')h.push('99 = no button');
+var h=[];if(pnPinOk(f.ok,0,f.id))h.push(f.id=='wind'||f.id=='buz'||f.id=='bled'?'0 = off':'0 = board default');if(f.id=='btn')h.push('99 = no button');
 r.hint.textContent=h.length?'('+h.join(', ')+')':'';
 }
 }
@@ -379,7 +385,7 @@ if(g!=pnG)return;pnAsgKnown=true;pnNone();pnGpio(g);
 }
 // Free GPIO (GET /gpiostatus, src/gpio_status_json.h): chained after /pinassign, the last link of the chain (pnBusy ends here).
 // A failed answer keeps the rows. The master is switched by /setparam/?gpioctl=on|off (X-MC), the pins by /setparam/?gpio<N>=on|off|in|release.
-var pnGpOwn={ow:'1-Wire',btn:'Button',an:'Analog',wind:'Anemometer',led:'Board LED',fn:'a function'};
+var pnGpOwn={ow:'1-Wire',btn:'Button',an:'Analog',wind:'Anemometer',buz:'Buzzer',bled:'Beep LED',led:'Board LED',fn:'a function'};
 var pnGpOps=['on','off','in','release'];
 function pnGpRow(pin){
 var r=pnGp[pin];if(r)return r;
@@ -427,6 +433,9 @@ function pinsLed(m){pnSet('boardled',m);}
 function pinsGpioCtl(m){pnSet('gpioctl',m);}
 function pinsChg(m){pnSet('chargeled',m=='auto'?'on':'off');}
 function pnBtn(txt,fn,cls){var b=document.createElement('button');b.type='button';b.className=cls||'mctab';b.textContent=txt;b.onclick=fn;return b;}
+// WEB-PINS-01: input plus checkmark button on one line, as on the Settings page
+function pnOkBtn(fn){var b=document.createElement('button');b.type='button';var i=document.createElement('i');i.className='btncheckmark';b.appendChild(i);b.onclick=fn;return b;}
+function pnInline(inp,btn){var g=document.createElement('span');g.className='mcinline';g.appendChild(inp);g.appendChild(btn);return g;}
 // maxLength counts characters; the store takes 15 bytes, so pnCut() caps by UTF-8 bytes
 function pnRow(id){
 var r=pnRows[id];if(r)return r;
@@ -434,9 +443,9 @@ var tr=document.createElement('tr'),th=document.createElement('th'),tn=document.
 th.scope='row';th.textContent=id;
 var inp=document.createElement('input');inp.type='text';inp.maxLength=15;inp.setAttribute('aria-label','Name of pin '+id);
 inp.oninput=function(){var v=pnCut(inp.value);if(v!=inp.value)inp.value=v;inp.setAttribute('data-dirty','1');};
-var sb=pnBtn('set',function(){inp.removeAttribute('data-dirty');pnSet('mcpname'+id,pnCut(inp.value));});
+var sb=pnOkBtn(function(){inp.removeAttribute('data-dirty');pnSet('mcpname'+id,pnCut(inp.value));});
 sb.setAttribute('aria-label','Set the name of pin '+id);
-tn.appendChild(inp);tn.appendChild(sb);
+tn.appendChild(pnInline(inp,sb));
 var db=pnBtn('',function(){pnSet('mcpio'+id,db.getAttribute('data-d')=='out'?'in':'out');},'mctab mcledbtn');
 td.appendChild(db);
 var lb=pnBtn('',function(){pnSet('mcpout'+id,lb.getAttribute('aria-pressed')=='true'?'off':'on');},'mctab mcledbtn');
@@ -473,3 +482,24 @@ else r.lt.textContent=p.l==1?'HIGH':'LOW';
 }
 }
 // PINS-JS-END
+// NBR-FIT-JS-BEGIN
+// WEB-NBR-SCROLL-01: the neighbour matrix scrolls itself sideways (overflow-x:auto). Safari with classic scroll bars
+// shows a bar for an overflow of a pixel or less on a small matrix; scroll only when it overflows by more than 2 px,
+// measured by the browser itself, and check again when the window size changes.
+function nbrFit(){document.querySelectorAll('#content_inner table[data-xscroll]').forEach(function(t){t.style.overflowX='auto';var r=t.querySelector('tr'),need=t.scrollWidth-t.clientWidth;if(r)need=Math.max(need,r.getBoundingClientRect().width-t.clientWidth);t.style.overflowX=need>2?'auto':'hidden';});}
+window.addEventListener('resize',function(){if(cpage=='neighbours')nbrFit();});
+// NBR-FIT-JS-END
+// SPEC-AUTO-JS-BEGIN
+// SPECTRUM-AUTO-01 (operator 2026-12-05): "Scan now" latches. A click starts back-to-back scans without a pause, at
+// most SPEC_AUTO_MAX; a second click stops after the scan in flight (one scan blocks the node for about 2 s and cannot
+// be cut short). A failed scan or leaving the page stops the series too. State lives here, not on the node: loadPage()
+// re-renders the button after every scan, specAfterLoad() restyles it and starts the next scan.
+// The next scan starts only from the reload that follows a scan within SPEC_AUTO_RELOAD_MS; a reload that never came
+// (reboot, expired login) ends the series instead of resuming it on a later visit of the page.
+var SPEC_AUTO_MAX=10,SPEC_AUTO_RELOAD_MS=15000,specAuto={on:false,n:0,busy:false,t:0};
+function specBtn(){var b=document.getElementById('spec_btn');if(!b)return;b.setAttribute('aria-pressed',specAuto.on?'true':'false');b.textContent=specAuto.on?'Stop ('+specAuto.n+'/'+SPEC_AUTO_MAX+')':'Scan now';b.disabled=specAuto.busy&&!specAuto.on;}
+function specRun(){specAuto.busy=true;specAuto.n++;specBtn();fetch('/callfunction/?spectrumscan=').then(function(r){return r.ok;}).catch(function(){return false;}).then(function(ok){specAuto.busy=false;specAuto.t=Date.now();if(!ok||specAuto.n>=SPEC_AUTO_MAX||cpage!='spectrum')specAuto.on=false;specBtn();if(cpage=='spectrum')loadPage('spectrum',csender,false);});}
+function specToggle(){if(specAuto.on){specAuto.on=false;specBtn();return;}if(specAuto.busy)return;specAuto.on=true;specAuto.n=0;specRun();}
+function specAfterLoad(){if(specAuto.on&&!specAuto.busy&&Date.now()-specAuto.t>SPEC_AUTO_RELOAD_MS)specAuto.on=false;specBtn();if(specAuto.on&&!specAuto.busy)specRun();}
+function specLeave(){specAuto.on=false;}
+// SPEC-AUTO-JS-END

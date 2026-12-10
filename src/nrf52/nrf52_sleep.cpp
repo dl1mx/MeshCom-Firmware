@@ -1,6 +1,10 @@
 // Issue 962 (docs/issue-962-deepsleep-verdict.md, section 6.4). See nrf52_sleep.h.
 
 #include "nrf52_sleep.h"
+#if defined(BOARD_HELTEC_T114)
+#include "t114_backlight.h"
+#include "beep.h"
+#endif
 
 #include <Arduino.h>
 #include <SPI.h>
@@ -51,6 +55,11 @@ extern bool bButtonCheck;
 
 void nrf52EnterDeepSleep()
 {
+    // The beeper first, while everything else still runs: the power-on tones in reverse order (--beep on).
+    #if defined(BOARD_HELTEC_T114)
+    beepSleep();
+    #endif
+
     // (a) Radio to sleep first, so it stops burning RX current while the rest
     // of this sequence runs. All three nRF52 boards use SX126x-Arduino and
     // share the same `Radio` global (nrf52_radio.cpp).
@@ -72,6 +81,7 @@ void nrf52EnterDeepSleep()
 
     // (c) Display off. RAK4631 has none.
     #if defined(BOARD_HELTEC_T114)
+    t114BacklightRelease(false);            // a dimmed backlight is PWM driven: back to GPIO first
     digitalWrite(PIN_TFT_LEDA_CTL, HIGH);   // TFT backlight off
     digitalWrite(PIN_TFT_VDD_CTL, HIGH);    // TFT VDD off
     #endif
@@ -96,6 +106,10 @@ void nrf52EnterDeepSleep()
     digitalWrite(PIN_VEXT_CTL, LOW);   // GPS/peripheral rail off
     #elif defined(BOARD_T_ECHO)
     digitalWrite(Power_On_Pin, LOW);   // peripheral rail off
+    #elif defined(BOARD_FAKETEC_V4)
+    digitalWrite(LED_GREEN, !LED_STATE_ON);
+    digitalWrite(GPS_EN_PIN, LOW);
+    digitalWrite(PIN_3V3_EN, LOW);
     #elif defined(BOARD_RAK4630)
     // Power down the green and blue LEDs on the RAK4630 board
     digitalWrite(LED_GREEN, !LED_STATE_ON);   // green LED off

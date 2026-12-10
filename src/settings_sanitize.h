@@ -76,6 +76,16 @@ bool sanitize_backlight_level(int &v, int def, const char *field, sanitize_log_f
 bool dht_type_valid(int v);
 /* Resets anything else (a wiped or corrupt value reads 0) to 11. Returns true if corrected. */
 bool sanitize_dht_type(int &v, sanitize_log_fn log);
+/* #1353: node_wifi_power (--wifitxpower) is stored in dBm, 2..20. Old images stored 60 in
+ * 0.25 dBm units; (int8_t)60*4 overflowed to -16 and ESP-IDF rejected it (valid range [8, 84]). */
+#define WIFI_TXPOWER_DBM_MIN 2
+#define WIFI_TXPOWER_DBM_MAX 20
+#define WIFI_TXPOWER_DBM_DEFAULT 15
+/* Migrates/validates the stored WiFi TX power (dBm). 2..20 unchanged; 21..84 = legacy 0.25 dBm units ->
+ * v/4 clamped to 2..20 (60 -> 15); anything else (0, negative, >84) -> 15. Returns true if corrected. */
+bool sanitize_wifi_power(int &v, sanitize_log_fn log);
+/* ESP-IDF esp_wifi_set_max_tx_power() argument for a dBm value: computed in int, dBm*4 clamped to [8, 84], cast last. */
+int8_t wifi_power_idf_arg(int dbm);
 /* DHT-PROBE-01: "found" = a read returned numbers. found latches on the first valid read and never clears;
  * an invalid read only burns one of the probe tries. */
 #define DHT_PROBE_TRIES 3
@@ -83,7 +93,7 @@ void dht_probe_step(bool &found, uint8_t &tries_left, bool read_valid);
 /* "found" / "read error" / "probing" / "not found" (longest 10 chars) */
 const char *dht_status_word(bool found, bool last_read_ok, uint8_t tries_left);
 
-/* A stored ping target (node_pingcall) must be a plain callsign:
+/* LRF 2.1 (D1): a stored ping target (node_pingcall) must be a plain callsign:
  * no group, no special target, not the node's own call (see ping_target.h).
  * An invalid one is cleared to "" and logged once as
  * field "node_pingcall", old value -> "". An empty target is valid ("off").
@@ -91,8 +101,10 @@ const char *dht_status_word(bool found, bool last_read_ok, uint8_t tries_left);
 bool sanitize_ping_target(char *pingcall, size_t n, const char *own_call, sanitize_log_fn log);
 
 // nRF52840 pins a stored GPIO setting must never claim: P0.00 and P0.01 carry the
-// 32 kHz crystal, P0.18 is nRESET.
+// 32 kHz crystal (driving them stops the FreeRTOS tick: the node hangs in the first
+// delay() of setup, console and web dead, reflashing does not help), P0.18 is nRESET.
 inline bool mcPinReservedNrf52840(int pin)
 {
     return pin == 0 || pin == 1 || pin == 18;
 }
+

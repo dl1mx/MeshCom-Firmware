@@ -9,15 +9,30 @@
 #include <HTTPClient.h>
 #include <Preferences.h>
 #include <WiFi.h>
-#include <WiFiClientSecure.h>
+#include "mc_tls/McTlsClient.h" // OTA-LOWHEAP-01 fix B: fork TLS client (records first, one root per host)
 
 #include <esp_flash.h>
+#include <esp_freertos_hooks.h> // AU-29: CPU0 idle hook during the staging erase
+#include <esp_timer.h>
 #include <esp_heap_caps.h>
 #include <esp_image_format.h>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 #include <esp_rom_crc.h>
 #include <esp_system.h>
+#include <lwip/priv/tcp_priv.h> // tcp_tw_pcbs: twPurge()
+#include <lwip/tcp.h>
+#include <lwip/tcpip.h>
+// ROM tinfl: the dry-run inflate in stageFinish. IDF 5 has a top-level miniz.h and turns the
+// <chip>/rom/ form into a #warning forwarder; IDF 4.4 (the app build) only has <chip>/rom/miniz.h
+// and a deprecated rom/miniz.h with a #warning. Both warnings break src/ under -Werror.
+#if __has_include(<miniz.h>)
+#include <miniz.h>
+#elif defined(CONFIG_IDF_TARGET_ESP32S3)
+#include <esp32s3/rom/miniz.h>
+#else
+#include <esp32/rom/miniz.h>
+#endif
 #if defined(CONFIG_IDF_TARGET_ESP32S3)
 #include <soc/soc.h>
 #include <soc/spi_mem_reg.h>
@@ -29,21 +44,49 @@
 #include <time.h>
 
 #include "../configuration_global.h"
+#include <loop_functions_extern.h> // schedule: node settings + clock source (after configuration_global.h)
+#include <meshcom_settings.h>
+#include "../fw_tls_alloc_cap.h"
+#include "../fw_au_buf.h"   // OTA-LOWHEAP-01 (a'): per-job record / dictionary AU buffer
 #include "../fw_update.h"
 #include "../fw_update_assets.h"
 #include "../fw_update_http.h"
-#include "../fw_update_roots.h"
 #include "../hmac_sha256.h"
+#include "../rtc_offset.h"   // rtcOffsetSec(): fixed node_utcoff for the schedule
 #include "../instrument.h" // INSTRUMENT_ENABLED: the bench-only STAGELAN job
+
+// INSTRUMENT builds: tag every allocation of the AU task inside a TLS session as owner "TLS" (--heapowners).
+#if INSTRUMENT_ENABLED
+struct TlsOwnerTag
+{
+    TlsOwnerTag() { instrument_heap_owner_push(INSTR_OWN_TLS); }
+    ~TlsOwnerTag() { instrument_heap_owner_pop(); }
+};
+#else
+struct TlsOwnerTag
+{
+    TlsOwnerTag() {}
+};
+#endif
 #include "../net_console.h"  // Serial -> MSerial: the AU log lines reach the net console too
+#include "../safeboot/fw_apply.h"  // fwInflateStream (shared with Safeboot)
+#include "../safeboot/safeboot_id.h" // sbIdParse: the board marker in the inflated head
 #include "../safeboot/safeboot_ver.h" // SafebootVerScan, AU_SAFEBOOT_MIN
+#include "../tz_rule.h"        // tzParse/tzOffsetSec: local time of the schedule
 #include "fw_update_net.h"
+#include "rm_au_go.h"      // rmAuAutoGates(): the same "clock is valid" definition as the auto gate
+#include "../clock_valid.h"
 
 // Measurement stub (-DFWNET_STUB): the five entry points as no-ops, so the flash cost of
 // the real layer (TLS, HTTPClient, mbedtls) is the difference between the two builds.
 #ifdef FWNET_STUB
 bool fwNetStart(FwNetJob, uint8_t) { return false; }
+#if INSTRUMENT_ENABLED
+bool fwNetStartLan(const char *, uint32_t, const char *) { return false; }
+#endif
 void fwNetGetStatus(FwNetStatus &out) { memset(&out, 0, sizeof(out)); }
+bool fwNetSessionActive(void) { return false; }
+void fwNetForgetAvail(void) {}
 bool fwNetPhoneHeld(void) { return false; }
 void fwNetHeapNow(uint32_t *ifree, uint32_t *iblk)
 {
@@ -52,11 +95,35 @@ void fwNetHeapNow(uint32_t *ifree, uint32_t *iblk)
     if (iblk != nullptr)
         *iblk = 0;
 }
+#if INSTRUMENT_ENABLED
+void fwNetSetHeapGateOverride(uint32_t) {}
+#endif
+#if INSTRUMENT_ENABLED || defined(MC_AU_TEST)
+bool fwNetForgetLast(void) { return false; }
+#endif
+void fwNetDropIdleBuf32(void) {}
+bool fwNetSchedGet(FwSchedView &v)
+{
+    memset(&v, 0, sizeof(v));
+    return false;
+}
+void fwNetSchedTick(void) {}
+#if INSTRUMENT_ENABLED
+void fwNetAutest(const char *) {}
+#endif
 bool fwNetStagedPending(void) { return false; }
 bool fwNetLoadRecord(FwStageRecord &) { return false; }
 void fwNetClearRecord(void) {}
 bool fwNetMarkHandover(const char *) { return false; }
 void fwNetUnmarkHandover(void) {}
+bool fwNetVerifyPending(const char *) { return false; }
+bool fwNetArmVerifyBoot(const char *) { return false; }
+FwVerifyBoot fwNetVerifyBoot(char *tag, size_t n)
+{
+    if (tag != nullptr && n > 0)
+        tag[0] = '\0';
+    return FWVB_NONE;
+}
 bool fwNetSafebootOld(void) { return false; }
 int fwNetSafebootVersion(void) { return -1; }
 bool fwNetSafebootCapable(void) { return false; }
@@ -83,17 +150,15 @@ void fwNetLastInstalledTag(char *out, size_t n)
 #ifndef FWNET_MIN_BLOCK
 #define FWNET_MIN_BLOCK 17000u
 #endif
-// TOTAL free heap needed before a TLS session (#1187). The block rule alone is not enough: the
-// P-384 chain verify peaks at about 69 KB of total heap. Measured on DK5EN-92 (classic, BLE paused):
-// free 88180 -> min 18968 = 69.2 KB; with a phone on BLE (no pause) free 59832 -> min 268 and
-// mbedtls -10368. 76000 = 69.2 KB + margin. S3 has no NimBLE pause and runs with 119 KB free
-// (min 63 KB during TLS), so non-classic targets keep 0 = no total-free check.
-#ifndef FWNET_MIN_FREE
-#if defined(CONFIG_IDF_TARGET_ESP32)
-#define FWNET_MIN_FREE 76000u
-#else
-#define FWNET_MIN_FREE 0u
+// TOTAL free heap needed before a TLS session: fwGateMinFree() in fw_update.h (classic 76000, S3 78000,
+// PSRAM-TLS 0 because FWNET_MIN_IFREE_PSRAM governs there). Measurements in the comment there.
+#ifdef FWNET_MIN_FREE
+#error "FWNET_MIN_FREE is replaced by fwGateMinFree() (fw_update.h): override FWNET_MIN_FREE_CLASSIC / FWNET_MIN_FREE_S3"
 #endif
+#if defined(CONFIG_IDF_TARGET_ESP32)
+#define FWNET_CLASSIC_TARGET true
+#else
+#define FWNET_CLASSIC_TARGET false
 #endif
 // Internal free heap still needed when mbedTLS runs on PSRAM (AU-13). Measured on DK5EN-14 (T-Deck
 // Plus, 10 checks right after boot): ifree 71.4 KB at job start, minimum 55.7 KB = about 16 KB
@@ -101,6 +166,7 @@ void fwNetLastInstalledTag(char *out, size_t n)
 #ifndef FWNET_MIN_IFREE_PSRAM
 #define FWNET_MIN_IFREE_PSRAM 24000u
 #endif
+#define FWNET_GATE_SETTLE_MS 500u        // idle task frees the stacks of deleted tasks (NimBLE) before the second reading
 #define FWNET_BLK 4096u                  // staging block, heap-allocated per job
 #define FWNET_JSON_MAX (300u * 1024u)    // releases/latest is about 65 KB; hard cap
 #define FWNET_IDLE_MS 20000u             // no byte for this long = stall
@@ -109,7 +175,8 @@ void fwNetLastInstalledTag(char *out, size_t n)
 #define FWNET_DL_DEADLINE_MS (30u * 60u * 1000u)       // whole DOWNLOAD body
 // Job task stack in BYTES (ESP-IDF xTaskCreate takes bytes, StackType_t is uint8_t;
 // uxTaskGetStackHighWaterMark() in the [AU];heap line "stk;" is the minimum FREE bytes, never
-// used). Real TLS check + download runs on the T-Beam (bench, 2026-10-17): stk;5692-5800 free of 12288,
+// used). Real TLS check + download runs on the T-Beam (tools/bench/runs/harness/
+// au13_tbeam92_20261017-075802/{run1,run2,download,download3}.log): stk;5692-5800 free of 12288,
 // i.e. about 6.5 KB peak use. Earlier 9.5 KB free values came from jobs refused at the gate that
 // never ran TLS and must not size the stack. Classic ESP32 (pause gate tight on internal RAM):
 // 10240 gives 2 KB back and leaves about 3.6 KB margin. ESP32-S3 and other targets are not
@@ -159,7 +226,20 @@ Avail s_av;
 
 char s_err[48]; // dynamic error text of the running job (one job at a time)
 
+#if INSTRUMENT_ENABLED
+uint32_t s_gateOver = 0; // bench: `--update heapgate <bytes>`, RAM only, 0 = off (fwNetSetHeapGateOverride)
+#endif
 
+#if INSTRUMENT_ENABLED
+// Arguments of the running STAGELAN job, copied in under s_mux by startJob().
+struct LanArg
+{
+    char url[200];
+    uint32_t ilen;
+    char tag[24];
+};
+LanArg s_lan;
+#endif
 
 // ---------------------------------------------------------------------------
 // markers: formatted into a stack buffer, written in one call (Print::printf
@@ -182,9 +262,55 @@ void auLog(const char *fmt, ...)
     Serial.printf("%s", b); // printf, not write(): only printf is mirrored to the net console
 }
 
+#if INSTRUMENT_ENABLED
+void heapMark(const char *when)
+{
+    auLog("[AU];heap;%s;free;%u;min;%u;blk;%u;stk;%u;ifree;%u;imin;%u;iblk;%u\n", when,
+          (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size(),
+          (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+          (unsigned)uxTaskGetStackHighWaterMark(nullptr), // bytes of stack never used
+          (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+          (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+          (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+}
+
+// W3 heap measurement (bench only): fixed-format lines, iblk from the same source as fwNetHeapNow().
+uint32_t s_lowFree = 0xFFFFFFFFu; // lowest internal free sampled since the job started
+uint32_t s_sampMs = 0;
+uint32_t s_sampBytes = 0;
+
+void auHeapLine(const char *where, const char *tail, bool withLowest)
+{
+    uint32_t fr = 0, bk = 0;
+    fwNetHeapNow(&fr, &bk);
+    if (fr < s_lowFree)
+        s_lowFree = fr;
+    if (withLowest)
+        auLog("[AU];heap;%s;free;%u;iblk;%u;min;%u;lowest;%u\n", where, (unsigned)fr, (unsigned)bk,
+              (unsigned)esp_get_minimum_free_heap_size(), (unsigned)s_lowFree);
+    else
+        auLog("[AU];heap;%s;free;%u;iblk;%u;min;%u%s\n", where, (unsigned)fr, (unsigned)bk,
+              (unsigned)esp_get_minimum_free_heap_size(), tail);
+}
+
+// Called per received chunk of CHECK and DOWNLOAD: sample every ~1 KB or 250 ms.
+void auHeapSample(uint32_t n)
+{
+    s_sampBytes += n;
+    const uint32_t now = millis();
+    if (s_sampBytes < 1024u && (uint32_t)(now - s_sampMs) < 250u)
+        return;
+    s_sampBytes = 0;
+    s_sampMs = now;
+    const uint32_t fr = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (fr < s_lowFree)
+        s_lowFree = fr;
+}
+#else
 inline void heapMark(const char *) {}
 inline void auHeapLine(const char *, const char *, bool) {}
 inline void auHeapSample(uint32_t) {}
+#endif
 
 // AU-13: the prebuilt arduino-esp32 2.0.14 mbedTLS is built with CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC
 // (caps 0x804), so a handshake needs about 56 KB of INTERNAL RAM. With PSRAM present mbedTLS gets
@@ -192,27 +318,133 @@ inline void auHeapSample(uint32_t) {}
 // NOTE: the hook is global, every mbedTLS user (net_console, ...) allocates from PSRAM afterwards.
 // The AU task stack and the FWNET_BLK staging block stay internal (flash writes disable the cache).
 bool s_tlsPsram = false;
+bool s_tlsHookInstalled = false;
+
+// FORMAL-01 mbedTLS #2: the chain is parsed before it is verified, so the peer chooses allocation sizes.
+// The hook below is installed once (every ESP32 board) and caps allocations ONLY while armed: from the start
+// of a CHECK/DOWNLOAD job to its end (fwNetTask, tlsCapArm()/tlsCapDisarm()). Disarmed it is the plain
+// allocator the library used before (caps 0x804 internal, or PSRAM first with internal fallback). The hook is
+// global, so another mbedTLS user (net_console) running during the job is capped too; that is acceptable: the
+// caps (fw_tls_alloc_cap.h) are 1.4x / 1.35x the observed need of a whole AU session, no legitimate TLS
+// session needs more, and a refused calloc is an ordinary mbedTLS allocation failure (-0x7F00) that
+// the caller already handles. The live byte count is atomic; blocks allocated before arming and freed while
+// armed only make the count smaller (clamped at 0), i.e. the cap errs permissive, never refuses wrongly.
+volatile bool s_tlsCapArmed = false;
+volatile uint32_t s_tlsCapLive = 0;
+volatile uint32_t s_tlsCapRefused = 0;
+
+// OTA-LOWHEAP-01 (a'): one AU buffer per CHECK/DOWNLOAD job, allocated at the job start while the big free block still
+// exists (buf32Acquire). While TLS sessions run it hosts their record buffers (the hook below serves every request of
+// the job task >= FW_AUBUF_MIN_RECORD from it first); after the last session is closed the dry-run inflate lends the
+// whole block as its 32 KB dictionary (stageDryRun). Size = max(in + out record of stock mbedTLS (2 x 16720 B in
+// 16-byte slots = 33440 B), TINFL_LZ_DICT_SIZE) = 33440 B (fwAuBufLenFor); the DryMem state (~11 KB) stays on the heap,
+// dict + DryMem (~44 KB) does not fit the ~40.9 KB block of a job start. Never created when PSRAM is present (the PSRAM
+// path stays as is). All AU buffer state is touched under s_buf32Mux only.
+#define FWNET_BUF32_RECS (fwAuBufRound(FWNET_TLS_REC_BUF) + fwAuBufRound(FWNET_TLS_OUT_BUF))
+#define FWNET_BUF32_LEN fwAuBufLenFor(FWNET_TLS_REC_BUF, FWNET_TLS_OUT_BUF, TINFL_LZ_DICT_SIZE)
+static_assert(FWNET_BUF32_LEN >= TINFL_LZ_DICT_SIZE, "AU buffer must hold the inflate dictionary");
+static_assert(FWNET_BUF32_LEN >= FWNET_BUF32_RECS, "AU buffer must hold the in + out record of one session");
+FwAuBuf s_buf32;                         // zero = no AU buffer (buf == nullptr)
+TaskHandle_t s_buf32Task = nullptr;      // only this task's TLS sessions use the AU buffer (net_console etc. stay on the heap)
+portMUX_TYPE s_buf32Mux = portMUX_INITIALIZER_UNLOCKED;
+volatile uint32_t s_buf32BadFree = 0;   // AU buffer pointers that were not the start of a live slot (double free / interior)
+volatile uint32_t s_buf32Hit = 0;       // job-task requests >= FW_AUBUF_MIN_RECORD served by the AU buffer
+volatile uint32_t s_buf32Miss = 0;      // ... that did not fit and went to the heap (logged by buf32Release)
+
+void tlsCapSub(uint32_t sz)
+{
+    uint32_t cur = __atomic_load_n(&s_tlsCapLive, __ATOMIC_RELAXED);
+    uint32_t nxt;
+    do
+        nxt = cur > sz ? cur - sz : 0u;
+    while (!__atomic_compare_exchange_n(&s_tlsCapLive, &cur, nxt, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+}
+
+// Free bytes the AU buffer holds for the gate (0 = no AU buffer, or lent as the dictionary).
+uint32_t buf32Held()
+{
+    uint32_t n = 0;
+    portENTER_CRITICAL(&s_buf32Mux);
+    if (s_buf32.buf != nullptr && !s_buf32.lent && s_buf32Task != nullptr)
+        n = (uint32_t)s_buf32.len;
+    portEXIT_CRITICAL(&s_buf32Mux);
+    return n;
+}
 
 void *tlsCalloc(size_t n, size_t size)
 {
     size_t total;
     if (!fwCallocSizeOk(n, size, &total))
         return nullptr;
-    void *p = heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    const bool armed = s_tlsCapArmed;
+    if (armed)
+    {
+        if (!fwTlsCapAllow(__atomic_load_n(&s_tlsCapLive, __ATOMIC_RELAXED), n, size, FW_TLS_CAP_PER_ALLOC,
+                           FW_TLS_CAP_SESSION, &total))
+        {
+            __atomic_fetch_add(&s_tlsCapRefused, 1u, __ATOMIC_RELAXED);
+            return nullptr;
+        }
+    }
+    void *p = nullptr;
+    if (armed && total >= FW_AUBUF_MIN_RECORD && s_buf32.buf != nullptr && xTaskGetCurrentTaskHandle() == s_buf32Task)
+    {
+        portENTER_CRITICAL(&s_buf32Mux);
+        p = fwAuBufAllocRecord(&s_buf32, total);
+        portEXIT_CRITICAL(&s_buf32Mux);
+        __atomic_fetch_add(p != nullptr ? &s_buf32Hit : &s_buf32Miss, 1u, __ATOMIC_RELAXED);
+        if (p != nullptr)
+        {
+            memset(p, 0, total); // calloc contract; outside the lock
+            __atomic_fetch_add(&s_tlsCapLive, (uint32_t)fwAuBufRound(total), __ATOMIC_RELAXED);
+            return p;
+        }
+    }
+    if (s_tlsPsram)
+        p = heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (p == nullptr)
         p = heap_caps_calloc(n, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (p != nullptr && armed)
+        __atomic_fetch_add(&s_tlsCapLive, (uint32_t)heap_caps_get_allocated_size(p), __ATOMIC_RELAXED);
     return p;
 }
 
-void tlsFree(void *p) { heap_caps_free(p); }
+void tlsFree(void *p)
+{
+    if (p != nullptr && s_buf32.buf != nullptr)
+    {
+        // An AU buffer pointer is never handed to the heap: the slot is released instead. Decided under the lock so
+        // that an AU buffer freed meanwhile (buf32Release) cannot leave a recycled heap address looking like ours.
+        bool owned;
+        size_t slot = 0;
+        portENTER_CRITICAL(&s_buf32Mux);
+        owned = fwAuBufOwns(&s_buf32, p);
+        if (owned)
+            slot = fwAuBufFree(&s_buf32, p);
+        portEXIT_CRITICAL(&s_buf32Mux);
+        if (owned)
+        {
+            if (slot == 0)
+                __atomic_fetch_add(&s_buf32BadFree, 1u, __ATOMIC_RELAXED); // logged by buf32Release
+            else if (s_tlsCapArmed)
+                tlsCapSub((uint32_t)slot);
+            return;
+        }
+    }
+    if (p != nullptr && s_tlsCapArmed)
+        tlsCapSub((uint32_t)heap_caps_get_allocated_size(p));
+    heap_caps_free(p);
+}
 
 // Install once, before the first TLS session of a job; true = mbedTLS runs on PSRAM.
 bool tlsAllocInstall()
 {
+    if (!s_tlsHookInstalled && mbedtls_platform_set_calloc_free(tlsCalloc, tlsFree) == 0)
+        s_tlsHookInstalled = true;
 // Only BOARD_HAS_PSRAM builds have PSRAM in the heap: without it esp32-hal-psram.h undefines
 // CONFIG_SPIRAM and Arduino never runs psramInit() (T-Beam Supreme, every ttgo_tbeam env).
 #if defined(BOARD_HAS_PSRAM)
-    if (!s_tlsPsram && psramFound() && mbedtls_platform_set_calloc_free(tlsCalloc, tlsFree) == 0)
+    if (!s_tlsPsram && s_tlsHookInstalled && psramFound())
     {
         s_tlsPsram = true;
         auLog("[AU];tlsalloc;psram\n");
@@ -220,6 +452,114 @@ bool tlsAllocInstall()
 #endif
     return s_tlsPsram;
 }
+
+// Armed for the whole TLS job; every exit of the job body reaches the single tlsCapDisarm() in fwNetTask
+// (the restart path re-arms in the new task, which resets the count).
+void tlsCapArm()
+{
+    tlsAllocInstall();
+    __atomic_store_n(&s_tlsCapLive, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_tlsCapRefused, 0u, __ATOMIC_RELAXED);
+    s_tlsCapArmed = s_tlsHookInstalled;
+}
+
+void tlsCapDisarm()
+{
+    s_tlsCapArmed = false;
+    const uint32_t r = __atomic_load_n(&s_tlsCapRefused, __ATOMIC_RELAXED);
+    if (r != 0u)
+        auLog("[AU];tlscap;refused;%lu\n", (unsigned long)r);
+}
+
+// Job start (fwNetTask, TLS jobs, after BLE pause / TFT shed and before the gate and the first TLS session): the
+// AU buffer is taken from the biggest block there is. No AU buffer (PSRAM board, no block) = exactly the old behaviour.
+// True = this task holds the AU buffer now (AU-30: false lets fwNetTask decide on the early restart).
+void buf32Release(); // below
+
+bool buf32Acquire()
+{
+    // Restart path: the old task detached its idle AU buffer (buf32Detach) instead of freeing it, so the new task's stack
+    // cannot land in the freed block before this task allocates again. Adopt it.
+    bool adopted = false;
+    portENTER_CRITICAL(&s_buf32Mux);
+    if (s_buf32.buf != nullptr && s_buf32Task == nullptr && !s_buf32.lent && fwAuBufLive(&s_buf32) == 0)
+    {
+        s_buf32Task = xTaskGetCurrentTaskHandle();
+        adopted = true;
+    }
+    portEXIT_CRITICAL(&s_buf32Mux);
+    if (adopted)
+    {
+        auLog("[AU];buf32;ok;%u;adopt\n", (unsigned)FWNET_BUF32_LEN);
+        return true;
+    }
+    buf32Release(); // a previous job's AU buffer that could not be freed then (live record) is retried here
+    if (!s_tlsHookInstalled || psramFound() || s_buf32.buf != nullptr)
+        return false; // PSRAM boards: records are in PSRAM already; leftover AU buffer: keep it unused
+    const uint32_t blk = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    uint8_t *b = blk >= FWNET_BUF32_LEN ? (uint8_t *)heap_caps_malloc(FWNET_BUF32_LEN, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+                                        : nullptr;
+    if (b == nullptr)
+    {
+        auLog("[AU];buf32;none;iblk;%u\n", (unsigned)blk);
+        return false;
+    }
+    portENTER_CRITICAL(&s_buf32Mux);
+    fwAuBufInit(&s_buf32, b, FWNET_BUF32_LEN);
+    s_buf32Task = xTaskGetCurrentTaskHandle();
+    portEXIT_CRITICAL(&s_buf32Mux);
+    auLog("[AU];buf32;ok;%u\n", (unsigned)FWNET_BUF32_LEN);
+    return true;
+}
+
+// Job end (after tlsCapDisarm and the restart branch; a restart hands the idle AU buffer to the new task via buf32Detach
+// instead, so the new task's stack cannot take the freed block). Freed only when no record slot is
+// live and the dictionary is not lent; otherwise it stays (never freed under a live session), unused by new
+// requests, and buf32Acquire() retries at the next job.
+void buf32Release()
+{
+    if (s_buf32.buf == nullptr)
+        return;
+    uint8_t *b = nullptr;
+    unsigned live;
+    portENTER_CRITICAL(&s_buf32Mux);
+    s_buf32Task = nullptr; // no new slots from here on
+    live = fwAuBufLive(&s_buf32) + (s_buf32.lent ? 1u : 0u);
+    if (live == 0)
+    {
+        b = s_buf32.buf;
+        fwAuBufInit(&s_buf32, nullptr, 0);
+    }
+    portEXIT_CRITICAL(&s_buf32Mux);
+    if (b != nullptr)
+        heap_caps_free(b);
+    else
+        auLog("[AU];buf32;busy;%u\n", live);
+    const uint32_t hit = __atomic_exchange_n(&s_buf32Hit, 0u, __ATOMIC_RELAXED);
+    const uint32_t miss = __atomic_exchange_n(&s_buf32Miss, 0u, __ATOMIC_RELAXED);
+    if (hit != 0 || miss != 0)
+        auLog("[AU];buf32;rec;hit;%lu;miss;%lu\n", (unsigned long)hit, (unsigned long)miss);
+    const uint32_t bad = __atomic_exchange_n(&s_buf32BadFree, 0u, __ATOMIC_RELAXED);
+    if (bad != 0)
+        auLog("[AU];buf32;badfree;%lu\n", (unsigned long)bad);
+}
+
+#if AU_BLE_PAUSE
+// Restart path: keeps an idle AU buffer for the new task (buf32Acquire adopts it); no task may take slots meanwhile.
+// A busy AU buffer (cannot happen after the job body: every session is closed) is released the normal way.
+bool buf32Detach()
+{
+    bool kept = false;
+    portENTER_CRITICAL(&s_buf32Mux);
+    if (s_buf32.buf != nullptr && !s_buf32.lent && fwAuBufLive(&s_buf32) == 0)
+    {
+        s_buf32Task = nullptr;
+        kept = true;
+    }
+    portEXIT_CRITICAL(&s_buf32Mux);
+    return kept;
+}
+#endif
 
 // Failed heap allocations while a job runs (heap_caps failed-alloc hook). mbedtls maps an
 // allocation failure inside the signature check of the chain verification to the same
@@ -232,6 +572,9 @@ const char *volatile s_afFirstFn;
 
 void onAllocFail(size_t size, uint32_t caps, const char *fn)
 {
+#if INSTRUMENT_ENABLED
+    instrument_note_alloc_fail(size, caps, fn); // whole-boot counter, plain stores
+#endif
     if (__atomic_fetch_add(&s_afN, 1u, __ATOMIC_RELAXED) == 0u)
     {
         s_afFirstSize = (uint32_t)size;
@@ -308,6 +651,12 @@ const char *runningVersion()
 // fwNetSafebootCapable() combines both verdicts.
 #define FWNET_KEY_HAND "hand"
 #define FWNET_KEY_NOCAP "nocap"
+// OTA-LOWHEAP-01 / AU-30 (classic ESP32 without PSRAM): "vpend" = tag of a record whose dry-run inflate was deferred
+// because its memory was not there after the download (everything else was proven: SHA-256 against the release digest,
+// read-back CRC, length). No "vpend" = verified (records written before AU-30 included). "vfy" = tag: an apply asked
+// for a verify boot; the next boot runs the dry run before WiFi and BLE take the big heap block, then hands over.
+#define FWNET_KEY_VPEND "vpend"
+#define FWNET_KEY_VFY "vfy"
 
 // Removes the record AND Safeboot's attempt counter: a new tag must not inherit the failed
 // attempts of an old one (AU-08 R4), and the handover marker. Neither key present is success.
@@ -323,6 +672,10 @@ bool nvsClearRecord()
         ok = p.remove(FWNET_KEY_TRIES) && ok;
     if (p.isKey(FWNET_KEY_HAND))
         ok = p.remove(FWNET_KEY_HAND) && ok;
+    if (p.isKey(FWNET_KEY_VPEND)) // AU-30: the verify mark belongs to the record
+        ok = p.remove(FWNET_KEY_VPEND) && ok;
+    if (p.isKey(FWNET_KEY_VFY))
+        ok = p.remove(FWNET_KEY_VFY) && ok;
     p.end();
     return ok;
 }
@@ -454,7 +807,7 @@ const char *pumpBody(WiFiClient &c, Pump &p, bool chunked, int32_t clen, uint32_
 // HTTP GET with redirects; returns nullptr and leaves the response header read
 // ---------------------------------------------------------------------------
 
-const char *httpFail(int code, WiFiClientSecure &c)
+const char *httpFail(int code, McTlsClient &c)
 {
     if (code > 0)
     {
@@ -488,7 +841,7 @@ struct Resp
 
 // Sends the GET, follows redirects (strict: GET only), checks for 200 and reads the
 // framing headers. The body is left unread on `c`.
-const char *httpGet(HTTPClient &http, WiFiClientSecure &c, const String &url, bool wantJson,
+const char *httpGet(HTTPClient &http, McTlsClient &c, const String &url, bool wantJson,
                     Resp &out)
 {
     static const char *kHdr[] = {"Transfer-Encoding", "Content-Encoding"};
@@ -541,17 +894,18 @@ static uint8_t s_twoBuf = 2;
 // The client context and the CA chain parse are not modelled (many small pieces).
 #define FWNET_PROBE_JOB (FWNET_BLK + 2048u)
 
-// Allocates the job block and two FWNET_TLS_REC_BUF internal blocks at once (what the job and
+// Allocates the job block, one FWNET_TLS_REC_BUF and one FWNET_TLS_OUT_BUF internal block at once (what the job and
 // mbedTLS then do), frees all three. The probe's own failed malloc must not count as the job's
 // first alloc failure (allocFailArm() is armed before the gate): the counters are put back.
-static bool twoRecBufProbe()
+static bool twoRecBufProbe(bool withRecords = true)
 {
     const uint32_t afN = s_afN, afSize = s_afFirstSize, afCaps = s_afFirstCaps, afMax = s_afMaxSize;
     const char *afFn = s_afFirstFn;
     void *j = heap_caps_malloc(FWNET_PROBE_JOB, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    void *a = j ? heap_caps_malloc(FWNET_TLS_REC_BUF, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) : nullptr;
-    void *b = a ? heap_caps_malloc(FWNET_TLS_REC_BUF, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) : nullptr;
-    const bool ok = (b != nullptr);
+    // withRecords false: the AU buffer holds the records, only the job's own block is probed
+    void *a = (j && withRecords) ? heap_caps_malloc(FWNET_TLS_REC_BUF, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) : nullptr;
+    void *b = a ? heap_caps_malloc(FWNET_TLS_OUT_BUF, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) : nullptr;
+    const bool ok = withRecords ? (b != nullptr) : (j != nullptr);
     if (b)
         heap_caps_free(b);
     if (a)
@@ -566,6 +920,36 @@ static bool twoRecBufProbe()
     return ok;
 }
 
+// Web requests are closed by the server, so each leaves a pcb in TIME_WAIT for 2 x MSL = 120 s, about 224 B of heap and
+// about 3.6 KB in a browser session (measured on DK5EN-92, 2026-11-06): enough to fail the gate right after the pages were
+// used. lwIP itself recycles these under pressure (tcp_kill_timewait); abort runs on the tcpip thread and sends nothing.
+volatile uint32_t s_twPurged = 0;
+volatile bool s_twDone = false;
+
+void twPurgeOnTcpip(void *)
+{
+    uint32_t n = 0;
+    while (tcp_tw_pcbs != nullptr)
+    {
+        tcp_abort(tcp_tw_pcbs);
+        n++;
+    }
+    s_twPurged = n;
+    s_twDone = true;
+}
+
+// Returns the number of pcbs freed; 0 if the tcpip thread did not answer in time.
+uint32_t twPurge()
+{
+    s_twPurged = 0;
+    s_twDone = false;
+    if (tcpip_callback(twPurgeOnTcpip, nullptr) != ERR_OK)
+        return 0;
+    for (uint32_t waited = 0; !s_twDone && waited < FW_SHED_MAX_MS; waited += FW_SHED_POLL_MS)
+        vTaskDelay(pdMS_TO_TICKS(FW_SHED_POLL_MS));
+    return s_twPurged;
+}
+
 // One evaluation of the pre-TLS gate; fr / bk / pb / ps / need receive the numbers it used.
 bool heapGateEval(uint32_t &fr, uint32_t &bk, uint32_t &pb, bool &ps, uint32_t &need)
 {
@@ -573,15 +957,27 @@ bool heapGateEval(uint32_t &fr, uint32_t &bk, uint32_t &pb, bool &ps, uint32_t &
     fr = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     bk = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     pb = ps ? (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : 0u;
-    uint32_t minFree = FWNET_MIN_FREE;
+    // (a') the AU buffer is the two record buffers of this job: its bytes count as free and as the record block
+    const uint32_t buf32B = ps ? 0u : buf32Held();
+    fr += buf32B;
+    if (bk < buf32B)
+        bk = buf32B;
+    uint32_t minFree = fwGateMinFree(FWNET_CLASSIC_TARGET, ps);
     uint32_t minIFree = FWNET_MIN_IFREE_PSRAM;
+#if INSTRUMENT_ENABLED
+    if (s_gateOver > 0) // bench: replaces the free-heap thresholds (up or down), so the TLS peak can be measured below the gate
+    {
+        minFree = s_gateOver;
+        minIFree = s_gateOver;
+    }
+#endif
     need = ps ? minIFree : minFree; // the free-heap floor that applies (the shedding estimate is measured against it)
     s_twoBuf = 2;
     if (!fwNetHeapGate(ps, fr, bk, pb, minFree, FWNET_MIN_BLOCK, minIFree, true))
         return false; // cheap checks refuse: no probe allocation
     if (ps)
         return true; // record buffers live in PSRAM
-    s_twoBuf = twoRecBufProbe() ? 1 : 0;
+    s_twoBuf = twoRecBufProbe(buf32B == 0u) ? 1 : 0;
     return fwNetHeapGate(ps, fr, bk, pb, minFree, FWNET_MIN_BLOCK, minIFree, s_twoBuf == 1);
 }
 
@@ -590,6 +986,9 @@ bool heapGateEval(uint32_t &fr, uint32_t &bk, uint32_t &pb, bool &ps, uint32_t &
 // and dropping the operator's console would not change the verdict); restored by shedRestore() at the end of the job on
 // every exit. KISS first and the gate is read again; the console session only if its estimate closes the gap.
 bool s_shedDone = false;
+bool s_gateFragmented = false; // the last refusal had enough free heap, but no room for the TLS record buffers
+volatile bool s_jobRestart = false;
+bool s_restartAvail = false;   // this run may still restart on a new stack
 bool s_shedAllowed = true; // set by fwNetTask before the job body
 uint8_t s_shedMask = 0;    // FW_SHED_* bits held now
 
@@ -629,12 +1028,33 @@ bool heapGateOk()
     auHeapLine("pregate", "", false);
     uint32_t fr, bk, pb, need;
     bool ps;
+    // OTA-LOWHEAP-01 A2: drop the closed web sockets (TIME_WAIT pcbs) before the FIRST reading, always, so the gate
+    // does not pass on memory that is about to be reclaimed or refuse on memory that is only parked.
+    {
+        const uint32_t purged0 = twPurge();
+        vTaskDelay(pdMS_TO_TICKS(FWNET_GATE_SETTLE_MS));
+        auLog("[AU];shed;tw0;%u\n", (unsigned)purged0);
+    }
     if (heapGateEval(fr, bk, pb, ps, need))
     {
         auHeapLine("gate", ";ok", false);
         return true;
     }
-    if (s_shedAllowed)
+    // Costs no service: drop the closed web sockets, let the idle task free what the BLE stop left behind.
+    {
+        const uint32_t before = fr;
+        const uint32_t purged = twPurge();
+        vTaskDelay(pdMS_TO_TICKS(FWNET_GATE_SETTLE_MS));
+        const bool ok = heapGateEval(fr, bk, pb, ps, need);
+        auLog("[AU];shed;tw;%u;free;%u;%u\n", (unsigned)purged, (unsigned)before, (unsigned)fr);
+        if (ok)
+        {
+            auHeapLine("gate", ";ok", false);
+            return true;
+        }
+    }
+    // Enough free heap and a restart left: the heap is split, stopping the console or KISS would not join it.
+    if (s_shedAllowed && !fwShedSkipForRestart(s_restartAvail, fr, need))
     {
         const uint8_t avail = auShedAvail();
         if (shedHold(fwShedFirst(s_shedAllowed, avail)))
@@ -657,8 +1077,17 @@ bool heapGateOk()
         }
     }
     auHeapLine("gate", ";refuse", false);
+    s_gateFragmented = (fr >= need);
     auLog("[AU];refuse;lowheap;ifree;%u;iblk;%u;pblk;%u;psram;%u;twobuf;%u\n", (unsigned)fr, (unsigned)bk,
           (unsigned)pb, (unsigned)ps, (unsigned)s_twoBuf);
+#if INSTRUMENT_ENABLED
+    if (s_shedDone) // only when something was shed and the gate still refuses
+    {
+        uint32_t f4, b4;
+        fwNetHeapNow(&f4, &b4);
+        auLog("[AU];shed;fail;free;%u;iblk;%u\n", (unsigned)f4, (unsigned)b4);
+    }
+#endif
     return false;
 }
 
@@ -692,8 +1121,8 @@ const char *runCheck(FwChannel ch)
     const char *err = nullptr;
     {
         String url = String("https://api.github.com/repos/") + fwChannelRepo(ch) + "/releases/latest";
-        WiFiClientSecure client;
-        client.setCACert(FW_UPDATE_ROOTS_PEM);
+        TlsOwnerTag tlsTag;   // INSTRUMENT: heap of this TLS session counts as owner "TLS"
+        McTlsClient client;   // trust anchor chosen per host on connect (fwRootForHost), bundle as fallback
         client.setHandshakeTimeout(FWNET_HANDSHAKE_S);
         HTTPClient http;
         Resp rs = {false, -1, false};
@@ -740,14 +1169,15 @@ const char *runCheck(FwChannel ch)
     else if (newer && !installable)
         auLog("[AU];refuse;nodigest\n");
 
-    const time_t now = time(nullptr);
+    bool clkOk = false;
+    const int64_t nowUtc = fwNetNodeUtc(clkOk);
     portENTER_CRITICAL(&s_mux);
     copyStr(s_st.availTag, sizeof(s_st.availTag), iz.tag);
     s_st.availNewer = newer;
     s_st.installable = installable;
     s_st.zlen = zlen;
     s_st.ilen = ilen;
-    s_st.lastCheckEpoch = now > 0 ? (uint32_t)now : 0;
+    s_st.lastCheckEpoch = fwNodeStamp(clkOk, nowUtc);
     s_av.checked = true;
     s_av.found = iz.found && iz.size > 0;
     s_av.haveDigest = iz.haveDigest;
@@ -910,6 +1340,154 @@ struct Stage
     DlCtx dl;
 };
 
+// QA-AU-01: Safeboot erases ota_0 before it inflates, so an inflate that ends at a length other
+// than ilen (ilen is the size of the separate .bin asset) would leave the node without an app.
+// Safeboot cannot be updated over the air, hence the app proves the staged bytes first.
+struct DryDec
+{
+    tinfl_decompressor d;
+    int step(const uint8_t *in, size_t *inSize, uint8_t *dictStart, uint8_t *outNext,
+             size_t *outSize, bool more)
+    {
+        mz_uint32 flags = TINFL_FLAG_PARSE_ZLIB_HEADER | (more ? TINFL_FLAG_HAS_MORE_INPUT : 0);
+        return (int)tinfl_decompress(&d, in, inSize, dictStart, outNext, outSize, flags);
+    }
+};
+
+struct DryRd
+{
+    uint32_t base; // stage start, relative to ota_0
+    bool read(uint32_t pos, uint8_t *dst, size_t n)
+    {
+        vTaskDelay(1); // about 2 MB of inflate: let the idle task run
+        return stageFlash(STAGE_READ, base + pos, dst, (uint32_t)n) == ESP_OK;
+    }
+};
+
+// Never writes: keeps only the head of the inflated image (marker check).
+struct DryWr
+{
+    uint8_t head[SB_ID_HEAD_LEN];
+    uint32_t have;
+    bool write(uint32_t pos, const uint8_t *src, size_t n)
+    {
+        if (pos < sizeof(head))
+        {
+            size_t c = sizeof(head) - pos < n ? sizeof(head) - pos : n;
+            memcpy(head + pos, src, c);
+            have = pos + (uint32_t)c;
+        }
+        return true;
+    }
+};
+
+struct DryMem
+{
+    DryDec dec;
+    DryWr wr;
+};
+
+// nullptr = the staged bytes inflate to exactly ilen bytes of an ESP image for this env.
+// Needs the private chip still armed. A NO_MARKER image (built before the board marker) passes.
+// Dict (32 KB) and state (~11 KB) are two allocations, so no single 44 KB block is needed. With
+// PSRAM they go there (the internal heap is tight after the download); on an ESP32 rev0/1 the
+// ROM tinfl is not covered by the PSRAM cache workaround, a spurious failure only refuses.
+const char *stageDryRun(const Stage &sg, uint8_t *in, uint32_t ilen)
+{
+    const uint32_t caps[2] = {MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT};
+    DryMem *m = nullptr;
+    uint8_t *dict = nullptr;
+    // (a') no record slot live (the TLS sessions are closed): the AU buffer block is the dictionary. DryMem stays on the heap.
+    uint8_t *buf32Dict = nullptr;
+    if (s_buf32.buf != nullptr)
+    {
+        portENTER_CRITICAL(&s_buf32Mux);
+        buf32Dict = (uint8_t *)fwAuBufTakeWhole(&s_buf32, TINFL_LZ_DICT_SIZE);
+        portEXIT_CRITICAL(&s_buf32Mux);
+        dict = buf32Dict;
+    }
+    if (!psramFound())
+    {
+        if (buf32Dict != nullptr)
+            auLog("[AU];dry;dict;buf32\n");
+        else
+        {
+            unsigned live = 0, lent = 0, have = 0;
+            portENTER_CRITICAL(&s_buf32Mux);
+            have = s_buf32.buf != nullptr ? 1u : 0u;
+            live = fwAuBufLive(&s_buf32);
+            lent = s_buf32.lent ? 1u : 0u;
+            portEXIT_CRITICAL(&s_buf32Mux);
+            auLog("[AU];dry;dict;heap;buf32;%u;live;%u;lent;%u\n", have, live, lent);
+        }
+    }
+    for (int i = psramFound() ? 0 : 1; i < 2; i++)
+    {
+        if (m == nullptr)
+            m = (DryMem *)heap_caps_malloc(sizeof(DryMem), caps[i]);
+        if (dict == nullptr)
+            dict = (uint8_t *)heap_caps_malloc(TINFL_LZ_DICT_SIZE, caps[i]);
+    }
+    const char *why = nullptr;
+    // AU-30: no refuse() line here: on a classic ESP32 stageFinish may defer the dry run to a verify boot
+    // (fwDryDeferOk) instead of refusing; it logs the outcome.
+    if (m == nullptr || dict == nullptr)
+    {
+        auLog("[AU];dry;nomem;dict;%u;mem;%u\n", dict != nullptr ? 1u : 0u, m != nullptr ? 1u : 0u);
+        why = "nomem";
+    }
+    else
+    {
+        m->wr.have = 0;
+        DryRd rd = {sg.off};
+        tinfl_init(&m->dec.d);
+        uint32_t total = 0;
+        const FwInflateResult r = fwInflateStream(m->dec, rd, m->wr, in, FWNET_BLK, dict,
+                                                  TINFL_LZ_DICT_SIZE, sg.dl.zlen, ilen, &total);
+        SbIdentity id;
+        SbIdReason sr = SB_ID_NO_IMAGE;
+        if (r != FWI_OK)
+        {
+            auLog("[AU];refuse;inflate_chk;%s;total;%u;ilen;%u\n", fwInflateReason(r),
+                  (unsigned)total, (unsigned)ilen);
+            why = "inflate_chk"; // not "inflate": that one is the layout refusal (layoutReason)
+        }
+        else if (m->wr.have < SB_ID_HEAD_LEN || m->wr.head[0] != 0xE9 ||
+                 (sr = sbIdParse(m->wr.head, m->wr.have, &id)) == SB_ID_NO_IMAGE)
+            why = refuse("image"); // no ESP image header, or no app descriptor at 0x20
+        else if (sr == SB_ID_OK && strcmp(id.env, MC_ENV_NAME) != 0)
+        {
+            auLog("[AU];refuse;env;%s;own;%s\n", id.env, MC_ENV_NAME);
+            why = "env";
+        }
+    }
+    if (buf32Dict != nullptr)
+    {
+        portENTER_CRITICAL(&s_buf32Mux);
+        fwAuBufReturnWhole(&s_buf32, buf32Dict);
+        portEXIT_CRITICAL(&s_buf32Mux);
+    }
+    else
+        heap_caps_free(dict);
+    heap_caps_free(m);
+    return why;
+}
+
+// AU-29: CPU0 idle hook of the staging erase. Runs in the IDLE0 task: flag + longest gap between two runs.
+// 32-bit microseconds (wrap after 71 min, far beyond an erase): single-word stores, no torn 64-bit reads.
+static volatile bool s_idle0Ran = false;
+static volatile uint32_t s_idle0Last = 0;
+static volatile uint32_t s_idle0MaxUs = 0;
+static bool idle0Hook(void)
+{
+    const uint32_t now = (uint32_t)esp_timer_get_time();
+    if (now - s_idle0Last > s_idle0MaxUs)
+        s_idle0MaxUs = now - s_idle0Last;
+    s_idle0Last = now;
+    s_idle0Ran = true;
+    return true;
+}
+
 // Returns nullptr, or the reason. On a reason nothing is left allocated and no record
 // survives; refusals before the first destructive step were printed by refuse(), the
 // lowheap refusal by heapGateOk(). minBlock != 0 only switches the pre-TLS heap gate on.
@@ -973,18 +1551,50 @@ const char *stagePrepare(Stage &sg, uint32_t zlen, uint32_t ilen, uint32_t minBl
     sg.dl.zlen = zlen;
     sha256Init(sg.dl.sha);
 
-    // erase in 64 KB steps with a yield between them
+    // erase in 64 KB steps; AU-29: each block blacks out CPU0 for ~300 ms, so after it sleep a real gap
+    // and wait (bounded) until the CPU0 idle task ran, else IDLE0 starves past the 5 s task watchdog.
     const char *err = nullptr;
     const uint32_t eraseLen = (zlen + 0xFFFu) & ~0xFFFu;
-    for (uint32_t e = 0; e < eraseLen && err == nullptr; e += 0x10000u)
+    const uint32_t nBlk = (eraseLen + FW_ERASE_STEP - 1u) / FW_ERASE_STEP;
+    uint32_t maxBlkMs = 0, maxGapMs = 0, failAt = 0;
+    auLog("[AU];erase;start;len;%u;blk;%u\n", (unsigned)eraseLen, (unsigned)nBlk);
+    s_idle0Ran = false;
+    const int64_t t0 = esp_timer_get_time();
+    s_idle0Last = (uint32_t)t0; // before the hook is registered: its first run must not see stale stamps
+    s_idle0MaxUs = 0;
+    const bool hooked = esp_register_freertos_idle_hook_for_cpu(idle0Hook, 0) == ESP_OK;
+    if (!hooked) // no idle guarantee then, only the fixed gap: say so, the idle0max below is meaningless
+        auLog("[AU];erase;nohook\n");
+    for (uint32_t e = 0; e < eraseLen && err == nullptr; e += FW_ERASE_STEP)
     {
-        uint32_t n = eraseLen - e < 0x10000u ? eraseLen - e : 0x10000u;
+        uint32_t n = eraseLen - e < FW_ERASE_STEP ? eraseLen - e : FW_ERASE_STEP;
+        const int64_t b0 = esp_timer_get_time();
         if (stageFlash(STAGE_ERASE, off + e, nullptr, n) != ESP_OK)
+        {
             err = "erase";
-        vTaskDelay(1);
+            failAt = e;
+        }
+        const int64_t b1 = esp_timer_get_time();
+        s_idle0Ran = false;
+        vTaskDelay(pdMS_TO_TICKS(FWNET_ERASE_GAP_MS));
+        for (uint32_t w = FWNET_ERASE_GAP_MS; hooked && !s_idle0Ran && w < 100u; w += 5u) // 100 ms total incl. the gap
+            vTaskDelay(pdMS_TO_TICKS(5));
+        const int64_t b2 = esp_timer_get_time();
+        const uint32_t blkMs = (uint32_t)((b1 - b0) / 1000), gapMs = (uint32_t)((b2 - b1) / 1000);
+        if (blkMs > maxBlkMs)
+            maxBlkMs = blkMs;
+        if (gapMs > maxGapMs)
+            maxGapMs = gapMs;
     }
+    if (hooked)
+        esp_deregister_freertos_idle_hook_for_cpu(idle0Hook, 0);
+    const uint32_t idle0Max = (uint32_t)(s_idle0MaxUs / 1000);
+    if (err == nullptr)
+        auLog("[AU];erase;ok;ms;%u;maxblk;%u;maxgap;%u;idle0max;%u\n",
+              (unsigned)((esp_timer_get_time() - t0) / 1000), (unsigned)maxBlkMs, (unsigned)maxGapMs, (unsigned)idle0Max);
     if (err != nullptr)
     {
+        auLog("[AU];erase;fail;at;%u\n", (unsigned)failAt);
         heap_caps_free(blk);
         sg.blk = nullptr;
         stageFlashDisarm();
@@ -1031,6 +1641,23 @@ const char *stageFinish(Stage &sg, const char *err, const char *tag, uint32_t il
         if (err == nullptr && crc != sg.dl.crc)
             err = "crc";
     }
+    // dry-run inflate while the chip is armed, before anything is committed (QA-AU-01)
+    bool vfyPending = false;
+    if (err == nullptr)
+    {
+        err = stageDryRun(sg, sg.blk, ilen);
+        const bool nomem = err != nullptr && strcmp(err, "nomem") == 0;
+        // AU-30: on a classic ESP32 the dry run's 44 KB never exist after WiFi start (T-Beam). The bytes are proven
+        // (digest, CRC, length): stage them with the verify mark; the apply runs the dry run on a verify boot.
+        if (fwDryDeferOk(AU_BLE_PAUSE && !psramFound(), nomem, expectSha != nullptr))
+        {
+            auLog("[AU];dry;defer;nomem\n");
+            err = nullptr;
+            vfyPending = true;
+        }
+        else if (nomem)
+            refuse("nomem");
+    }
     heap_caps_free(sg.blk);
     sg.blk = nullptr;
     stageFlashDisarm(); // the private chip is not used past this point
@@ -1048,8 +1675,9 @@ const char *stageFinish(Stage &sg, const char *err, const char *tag, uint32_t il
         rec.ilen = ilen;
         rec.crc32 = crc;
         memcpy(rec.sha256, dig, sizeof(rec.sha256));
-        const time_t now = time(nullptr);
-        rec.ts = now > 0 ? (uint32_t)now : 0;
+        bool clkOk = false;
+        const int64_t nowUtc = fwNetNodeUtc(clkOk);
+        rec.ts = fwNodeStamp(clkOk, nowUtc);
         uint8_t enc[FW_STAGE_ENC_LEN];
         const size_t el = fwRecordEncode(rec, enc, sizeof(enc));
         Preferences p;
@@ -1057,13 +1685,33 @@ const char *stageFinish(Stage &sg, const char *err, const char *tag, uint32_t il
             err = "nvs";
         else
         {
-            if (p.putBytes(FWNET_KEY_REC, enc, el) != el)
-                err = "nvs";
-            else if (p.putString(FWNET_KEY_LAST, tag) == 0)
+            // AU-30: verify mark FIRST, then the record, then the reinstall guard; any failed write drops all three
+            // (fwStageCommit, host-tested). A mark left without a record is harmless (stagePrepare/nvsClearRecord
+            // remove it, the apply check fires only on a tag match).
+            struct CommitCtx
             {
-                p.remove(FWNET_KEY_REC);
+                Preferences *p;
+                const char *tag;
+                const uint8_t *enc;
+                size_t el;
+            } cx = {&p, tag, enc, el};
+            const bool wrote = fwStageCommit(
+                vfyPending,
+                [](void *c, FwStageKey k) -> bool {
+                    CommitCtx &x = *(CommitCtx *)c;
+                    if (k == FW_SK_REC)
+                        return x.p->putBytes(FWNET_KEY_REC, x.enc, x.el) == x.el;
+                    return x.p->putString(k == FW_SK_VPEND ? FWNET_KEY_VPEND : FWNET_KEY_LAST, x.tag) != 0;
+                },
+                [](void *c, FwStageKey k) {
+                    Preferences &q = *((CommitCtx *)c)->p;
+                    const char *key = k == FW_SK_VPEND ? FWNET_KEY_VPEND : (k == FW_SK_REC ? FWNET_KEY_REC : FWNET_KEY_LAST);
+                    if (q.isKey(key))
+                        q.remove(key);
+                },
+                &cx);
+            if (!wrote)
                 err = "nvs";
-            }
             p.end();
         }
     }
@@ -1080,7 +1728,7 @@ const char *stageFinish(Stage &sg, const char *err, const char *tag, uint32_t il
     s_st.stagedIlen = ilen;
     s_stagedKnown = true;
     portEXIT_CRITICAL(&s_mux);
-    auLog("[AU];stage;ok;tag;%s;zlen;%u\n", tag, (unsigned)zlen);
+    auLog("[AU];stage;ok;tag;%s;zlen;%u%s\n", tag, (unsigned)zlen, vfyPending ? ";vfy;pending" : "");
     return nullptr;
 }
 
@@ -1117,8 +1765,8 @@ const char *runDownload()
 
     uint32_t t0 = millis();
     {
-        WiFiClientSecure client;
-        client.setCACert(FW_UPDATE_ROOTS_PEM);
+        TlsOwnerTag tlsTag;   // INSTRUMENT: heap of this TLS session counts as owner "TLS"
+        McTlsClient client;   // trust anchor chosen per host on connect (fwRootForHost), bundle as fallback
         client.setHandshakeTimeout(FWNET_HANDSHAKE_S);
         HTTPClient http;
         Resp rs = {false, -1, false};
@@ -1139,6 +1787,67 @@ const char *runDownload()
     return stageFinish(sg, err, tag, ilen, av.sha);
 }
 
+#if INSTRUMENT_ENABLED
+// STAGELAN: DOWNLOAD's stage path fed from the bench LAN over plain http (no TLS, no redirect).
+// The compressed length is the Content-Length; the SHA-256 is computed and recorded.
+const char *runStageLan()
+{
+    const LanArg a = s_lan;
+    FwLanUrl u;
+    if (!fwLanUrlParse(a.url, u))
+        return refuse("url");
+
+    static const char *kHdr[] = {"Transfer-Encoding", "Content-Encoding"};
+    WiFiClient client;
+    HTTPClient http;
+    http.setReuse(false); // "Connection: close"
+    http.setTimeout(15000);
+    http.setConnectTimeout(10000);
+    http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+    http.collectHeaders(kHdr, 2);
+    if (!http.begin(client, String(u.host), u.port, String(u.path)))
+        return "begin";
+    const int code = http.GET();
+    if (code != HTTP_CODE_OK)
+    {
+        if (code > 0)
+            snprintf(s_err, sizeof(s_err), "http %d", code);
+        else
+            snprintf(s_err, sizeof(s_err), "conn %d", code);
+        http.end();
+        return s_err;
+    }
+    const bool chunked = http.header("Transfer-Encoding").equalsIgnoreCase("chunked");
+    String ce = http.header("Content-Encoding");
+    const bool encoded = ce.length() > 0 && !ce.equalsIgnoreCase("identity");
+    const int32_t clen = http.getSize();
+    if (chunked || encoded)
+    {
+        http.end();
+        return "enc";
+    }
+    if (clen <= 0)
+    {
+        http.end();
+        return "size";
+    }
+    const uint32_t zlen = (uint32_t)clen;
+    Stage sg;
+    const char *err = stagePrepare(sg, zlen, a.ilen, 0);
+    if (err != nullptr)
+    {
+        http.end();
+        return err;
+    }
+    const uint32_t t0 = millis();
+    Pump pump = {sg.blk, 0, dlFeed, &sg.dl};
+    err = pumpBody(client, pump, false, clen, zlen, FWNET_DL_DEADLINE_MS);
+    http.end();
+    if (err == nullptr && sg.dl.written == zlen)
+        auLog("[AU];dl;bytes;%u;ms;%u\n", (unsigned)sg.dl.written, (unsigned)(millis() - t0));
+    return stageFinish(sg, err, a.tag, a.ilen, nullptr);
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // task
@@ -1147,17 +1856,30 @@ const char *runDownload()
 void fwNetTask(void *)
 {
     s_err[0] = '\0';
+#if INSTRUMENT_ENABLED
+    s_lowFree = 0xFFFFFFFFu;
+    s_sampMs = millis();
+    s_sampBytes = 0;
+#endif
     auHeapLine("start", "", false);
     heapMark("start");
     allocFailArm();
+    const bool tlsJob = (s_argJob == FWJ_CHECK || s_argJob == FWJ_DOWNLOAD);
+    if (tlsJob)
+        tlsCapArm();
     // Spec 7 / 8.1: under the BLE guard the pause is forced (a phone may be linked), on every board; without it the
     // classic ESP32 pauses BLE only when no phone is connected.
-    const bool tlsJob = (s_argJob == FWJ_CHECK || s_argJob == FWJ_DOWNLOAD);
     const bool guarded = tlsJob && auBleGuardActive();
     bool blePaused = false;
     bool phoneHeld = false;
 #if AU_BLE_PAUSE
-    if (guarded)
+    const bool restarted = s_jobRestart; // second run on a new stack, see the end of the job body
+    s_jobRestart = false;
+    if (restarted)
+    {
+        blePaused = true; // still paused by the first run
+    }
+    else if (guarded)
     {
         // a chained DOWNLOAD finds BLE already down (the pause is kept for the whole guard)
         blePaused = esp32BleForcePause();
@@ -1181,9 +1903,110 @@ void fwNetTask(void *)
         shedHold(FW_SHED_TFT);
         auLog("[AU];shed;tft\n");
     }
+    // OTA-LOWHEAP-01 (a'): after the BLE pause / TFT release (they only add free memory, so the block is the biggest
+    // it gets) and before the gate and the first TLS session. The restart path runs this again in the new task.
+    bool haveBuf32 = false;
+#if AU_BLE_PAUSE
+    // AU-30: a restarted task first lets the idle task free the old task's stack (vTaskDelete(self) defers that), so the
+    // block it split is whole again before the AU buffer is taken.
+    if (restarted && tlsJob)
+        vTaskDelay(pdMS_TO_TICKS(FWNET_GATE_SETTLE_MS));
+#endif
+    if (tlsJob)
+        haveBuf32 = buf32Acquire();
+#if AU_BLE_PAUSE
+    // AU-30: no AU buffer because this task's own stack (created by startJob() before the BLE pause) splits the biggest
+    // block: run the job on a new stack now, allocated with BLE down, before any TLS work. Missed for lack of a block
+    // only (hook installed, no leftover buffer); the new task has restarted = true, so neither restart fires again.
+    // Nothing to hand over: no buffer; shed state, BUSY and the guard carry over as in the
+    // end-of-job restart below (the TFT hold is not taken twice: the sprite is already gone, auShedAvail drops the bit).
+    if (tlsJob && fwJobEarlyRestartDue(blePaused || (guarded && esp32BleDown()), restarted, psramFound(),
+                                       haveBuf32 || !s_tlsHookInstalled || s_buf32.buf != nullptr))
+    {
+        auLog("[AU];shed;restart;buf32;iblk;%u\n",
+              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        // AU-30 (advisor rework): hold the current biggest internal block while the new task is created, so its stack
+        // lands in some other heap and cannot split the block the AU buffer needs (the old stack, freed behind us, joins
+        // it again). The hold lives only around the create call. Poisoning may make the exact size unobtainable: one
+        // retry 256 B smaller still leaves no room for a stack in that block.
+        // The hold attempts and a failed task create must not count as the job's alloc failures (allocFailArm() ran at
+        // task start; the "noheld" and "noblk" paths below go on with the job): the counters are put back after the
+        // create, as twoRecBufProbe() does.
+        const uint32_t afN = s_afN, afSize = s_afFirstSize, afCaps = s_afFirstCaps, afMax = s_afMaxSize;
+        const char *afFn = s_afFirstFn;
+        const uint32_t hblk = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        void *hold = heap_caps_malloc(hblk, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (hold == nullptr && hblk > 256u)
+            hold = heap_caps_malloc(hblk - 256u, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        bool made = false;
+        if (hold != nullptr)
+        {
+            tlsCapDisarm(); // the new task arms again
+            s_jobRestart = true;
+            made = xTaskCreatePinnedToCore(fwNetTask, "fwnet", FWNET_TASK_STACK, nullptr, 1, nullptr, FWNET_CORE) == pdPASS;
+            heap_caps_free(hold);
+        }
+        if (!made) // the new task (if any) arms its own counters: put this task's back only when it goes on
+        {
+            s_afN = afN;
+            s_afFirstSize = afSize;
+            s_afFirstCaps = afCaps;
+            s_afMaxSize = afMax;
+            s_afFirstFn = afFn;
+        }
+        if (hold == nullptr)
+            auLog("[AU];shed;restart;noheld\n"); // go on here without the AU buffer, as before AU-30
+        else
+        {
+            if (made)
+            {
+                auLog("[AU];shed;restart;placed\n");
+                vTaskDelete(nullptr);
+            }
+            s_jobRestart = false;
+            tlsCapArm(); // no stack outside the big block: go on here without the AU buffer, as before AU-30
+            auLog("[AU];shed;restart;noblk\n");
+        }
+    }
+#endif
     s_shedAllowed = fwShedAllowed(blePaused, guarded, phoneHeld);
+    s_gateFragmented = false;
+#if AU_BLE_PAUSE
+    s_restartAvail = !restarted && (blePaused || (guarded && esp32BleDown()));
+#endif
     const char *err = (s_argJob == FWJ_CHECK) ? runCheck((FwChannel)s_argCh)
+#if INSTRUMENT_ENABLED
+                      : (s_argJob == FWJ_STAGELAN) ? runStageLan()
+#endif
                                                    : runDownload();
+    tlsCapDisarm(); // every return of the job body (the restart below re-arms in the new task)
+#if AU_BLE_PAUSE
+    // Enough free heap, but split: the record buffers do not fit (DK5EN-92, 2026-11-06: 80 KB free, largest block 26.6 KB
+    // with this task's stack inside the big region, 38.9 KB with the stack elsewhere; a wait or a BLE cycle on this stack
+    // changes nothing). Run the job once more on a new stack, allocated now that BLE has freed its heap; this stack is
+    // freed behind it. BLE stays paused for the new task; the job stays BUSY, so a guard is held meanwhile.
+    if (fwJobRestartDue(blePaused || (guarded && esp32BleDown()), restarted, s_gateFragmented,
+                        err != nullptr && strcmp(err, "lowheap") == 0))
+    {
+        s_jobRestart = true;
+        auLog("[AU];shed;restart\n");
+        // (a') the idle AU buffer goes to the new task (it adopts it in buf32Acquire): freeing it first would let the new
+        // stack land in that block. All TLS sessions of the job body are closed here.
+        buf32Detach();
+        if (xTaskCreatePinnedToCore(fwNetTask, "fwnet", FWNET_TASK_STACK, nullptr, 1, nullptr, FWNET_CORE) == pdPASS)
+            vTaskDelete(nullptr);
+        s_jobRestart = false;
+    }
+#endif
+#if AU_BLE_PAUSE
+    // AU-30: a guarded CHECK with a chained DOWNLOAD keeps its idle AU buffer for it (the DOWNLOAD adopts it in
+    // buf32Acquire), so the DOWNLOAD task's stack, created by the loop before that, cannot land in the freed block. When
+    // no DOWNLOAD follows, the loop frees it on releasing the guard (fwNetDropIdleBuf32).
+    if (s_argJob == FWJ_CHECK && guarded && err == nullptr && auBleGuardChainPending() && buf32Detach())
+        auLog("[AU];buf32;keep;chain\n");
+    else
+#endif
+        buf32Release(); // all TLS sessions of the job body are closed (every exit; a failed restart lands here too)
     auHeapLine("peak", "", true);
     heapMark("end"); // after every client object is gone
     allocFailMark("end");
@@ -1337,7 +2160,11 @@ namespace
 {
 // Shared start: marks the job running, records its arguments (inside the critical section,
 // so a refused start never touches the running job's), creates the task.
+#if INSTRUMENT_ENABLED
+bool startJob(FwNetJob job, uint8_t channel, const LanArg *lan)
+#else
 bool startJob(FwNetJob job, uint8_t channel)
+#endif
 {
     if (WiFi.status() != WL_CONNECTED)
         return false;
@@ -1359,6 +2186,10 @@ bool startJob(FwNetJob job, uint8_t channel)
         s_st.lastErr[0] = '\0';
         s_argJob = job;
         s_argCh = channel;
+#if INSTRUMENT_ENABLED
+        if (lan != nullptr)
+            s_lan = *lan;
+#endif
         ok = true;
     }
     portEXIT_CRITICAL(&s_mux);
@@ -1372,6 +2203,10 @@ bool startJob(FwNetJob job, uint8_t channel)
         s_st = prev;
         s_busy = false;
         portEXIT_CRITICAL(&s_mux);
+        // AU-30: no block for the task stack (e.g. right after a CHECK whose stack the idle task has not freed yet while
+        // the AU buffer is kept for the chained DOWNLOAD): say so, the caller retries or gives up
+        auLog("[AU];task;nostack;iblk;%u\n",
+              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         return false;
     }
     return true;
@@ -1382,9 +2217,29 @@ bool fwNetStart(FwNetJob job, uint8_t channel)
 {
     if (job != FWJ_CHECK && job != FWJ_DOWNLOAD)
         return false;
+#if INSTRUMENT_ENABLED
+    return startJob(job, channel, nullptr);
+#else
     return startJob(job, channel);
+#endif
 }
 
+#if INSTRUMENT_ENABLED
+bool fwNetStartLan(const char *url, uint32_t ilen, const char *tag)
+{
+    FwLanUrl u;
+    FwVersion v;
+    LanArg a;
+    if (url == nullptr || tag == nullptr || strlen(url) >= sizeof(a.url) || strlen(tag) >= sizeof(a.tag) ||
+        !fwLanUrlParse(url, u) || ilen == 0 || ilen > 16u * 1024u * 1024u || !fwParseTag(tag, v))
+        return false;
+    memset(&a, 0, sizeof(a));
+    copyStr(a.url, sizeof(a.url), url);
+    a.ilen = ilen;
+    copyStr(a.tag, sizeof(a.tag), tag);
+    return startJob(FWJ_STAGELAN, 0, &a);
+}
+#endif
 
 void fwNetHeapNow(uint32_t *ifree, uint32_t *iblk)
 {
@@ -1404,8 +2259,59 @@ void fwNetHeapNow(uint32_t *ifree, uint32_t *iblk)
         *iblk = bk;
 }
 
+#if INSTRUMENT_ENABLED
+void fwNetSetHeapGateOverride(uint32_t bytes)
+{
+    s_gateOver = bytes; // plain word store, read by the job task; bench use only
+}
+#endif
+
+// AU-30: also in MC_AU_TEST bench builds (tools/mc_build_defines.py), so repeated downloads can be run on a normal
+// (non-INSTRUMENT) image. Never set in CI or release builds.
+#if INSTRUMENT_ENABLED || defined(MC_AU_TEST)
+bool fwNetForgetLast(void)
+{
+    Preferences p;
+    if (!p.begin(FWNET_NS, false))
+        return false;
+    if (p.isKey(FWNET_KEY_LAST))
+        p.remove(FWNET_KEY_LAST);
+    p.end();
+    return true;
+}
+#endif
 
 bool fwNetPhoneHeld(void) { return deviceConnected || isPhoneReady != 0; }
+
+// OTA-LOWHEAP-01 / AU-30: a CHECK under the guard kept its idle AU buffer for a chained DOWNLOAD (buf32Detach); the
+// guard ended without one adopting it. Same idle test as buf32Detach/buf32Acquire under the mux, so an owned, lent or
+// live buffer is never touched (the guard never ends while a job is BUSY).
+void fwNetDropIdleBuf32(void)
+{
+    uint8_t *b = nullptr;
+    portENTER_CRITICAL(&s_buf32Mux);
+    if (s_buf32.buf != nullptr && s_buf32Task == nullptr && !s_buf32.lent && fwAuBufLive(&s_buf32) == 0)
+    {
+        b = s_buf32.buf;
+        fwAuBufInit(&s_buf32, nullptr, 0);
+    }
+    portEXIT_CRITICAL(&s_buf32Mux);
+    if (b != nullptr)
+    {
+        heap_caps_free(b);
+        auLog("[AU];buf32;drop\n");
+    }
+}
+
+// OTA-LOWHEAP-01 A3: s_busy is set in startJob() before the task exists and cleared at the one exit of fwNetTask
+// (success, refusal, failure, abort) and when the task cannot be created; the restart keeps it set.
+bool fwNetSessionActive(void)
+{
+    portENTER_CRITICAL(&s_mux);
+    const bool b = s_busy;
+    portEXIT_CRITICAL(&s_mux);
+    return b;
+}
 
 void fwNetGetStatus(FwNetStatus &out)
 {
@@ -1414,6 +2320,275 @@ void fwNetGetStatus(FwNetStatus &out)
     out = s_st;
     portEXIT_CRITICAL(&s_mux);
 }
+
+void fwNetForgetAvail(void)
+{
+    portENTER_CRITICAL(&s_mux);
+    s_st.availTag[0] = '\0';
+    s_st.availNewer = false;
+    s_st.installable = false;
+    s_st.zlen = 0;
+    s_st.ilen = 0;
+    s_st.lastCheckEpoch = 0;
+    memset(&s_av, 0, sizeof(s_av));
+    portEXIT_CRITICAL(&s_mux);
+}
+
+// ---------------------------------------------------------------------------
+// Install schedule (src/fw_schedule.h). Computes and shows a planned install time and logs when it is due.
+// It never starts a job: nothing in this section creates one, and the bench candidate
+// (INSTRUMENT `--autest release`) lives only in the RAM words below, never in s_st/s_av, so it cannot
+// reach the DOWNLOAD path (test/test_au_schedule pins that by source text).
+// ---------------------------------------------------------------------------
+namespace
+{
+struct SchedOff
+{
+    bool rule;
+    TzRule r;
+    int32_t fixed;
+};
+
+int32_t schedOff(int64_t utc, void *c)
+{
+    const SchedOff *s = (const SchedOff *)c;
+    if (s->rule)
+        return tzOffsetSec(&s->r, utc < 0 ? 0u : (uint32_t)utc);
+    return s->fixed;
+}
+
+char s_dueLogged[24]; // tag the due line was logged for; cleared while not due
+
+#if INSTRUMENT_ENABLED
+bool s_simOn = false;    // `--autest release`: a simulated candidate
+int64_t s_simRel = 0;    // its release instant, UTC
+int64_t s_jumpS = 0;     // `--autest jump`: seconds added to the clock of the schedule evaluation ONLY
+#endif
+
+// Node time as a UTC instant. ok = false while no GPS/RTC/NTP has set the node clock (then 0).
+int64_t schedNowUtc(bool &ok)
+{
+    bool tv = false, ph = false;
+    rmAuAutoGates(&tv, &ph);
+    ok = tv && mcClockYearValid(meshcom_settings.node_date_year, mcBuildYear(__DATE__));
+    if (!ok)
+        return 0;
+    return rtcUtcFromLocalFields(meshcom_settings.node_date_year, meshcom_settings.node_date_month,
+                                 meshcom_settings.node_date_day, meshcom_settings.node_date_hour,
+                                 meshcom_settings.node_date_minute, meshcom_settings.node_date_second,
+                                 meshcom_settings.node_utcoff);
+}
+
+// Fills in/so/tag; false when there is no candidate release. sim/jumped are INSTRUMENT-only facts.
+// The clock is the node time (node_date_*) converted to UTC with node_utcoff: the libc clock is never set on this
+// firmware (no SNTP, no settimeofday), so it must not be read here. The candidate is checked first: with none, the
+// once-a-second tick returns before it parses the TZ string.
+bool schedFill(FwSchedIn &in, SchedOff &so, char *tag, bool &sim, bool &jumped)
+{
+    memset(&in, 0, sizeof(in));
+    sim = false;
+    jumped = false;
+    tag[0] = '\0';
+    char avail[24];
+    avail[0] = '\0';
+    bool haveCand = false;
+#if INSTRUMENT_ENABLED
+    if (s_simOn)
+    {
+        haveCand = true;
+        sim = true;
+    }
+#endif
+    if (!haveCand)
+    {
+        bool newer;
+        portENTER_CRITICAL(&s_mux);
+        newer = s_st.availNewer;
+        copyStr(avail, sizeof(avail), s_st.availTag);
+        portEXIT_CRITICAL(&s_mux);
+        if (!newer || avail[0] == '\0')
+            return false;
+    }
+
+    bool clockOk;
+    const int64_t now = schedNowUtc(clockOk);
+    in.clockValid = clockOk;
+    in.nowUtc = now;
+#if INSTRUMENT_ENABLED
+    if (s_jumpS != 0)
+    {
+        in.nowUtc += s_jumpS; // the evaluation clock only; the release year below uses the real clock
+        jumped = true;
+    }
+#endif
+    if (haveCand)
+    {
+#if INSTRUMENT_ENABLED
+        in.haveRelease = true;
+        in.releaseUtc = s_simRel;
+        copyStr(tag, 24, "sim");
+#endif
+    }
+    else
+    {
+        FwVersion v;
+        // the release date is the tag's MM.DD; the year comes from the clock, so no clock = no plan
+        int64_t rel;
+        if (!clockOk || !fwParseTag(avail, v) || !v.hasDate || !fwSchedReleaseFromMd(v.month, v.day, now, rel))
+            return false;
+        in.haveRelease = true;
+        in.releaseUtc = rel;
+        copyStr(tag, 24, avail);
+    }
+
+    so.rule = meshcom_settings.node_tz[0] != '\0' && tzParse(meshcom_settings.node_tz, &so.r);
+    so.fixed = rtcOffsetSec(meshcom_settings.node_utcoff);
+    in.off = schedOff;
+    in.ctx = &so;
+    in.delayDays = meshcom_settings.node_audelay;
+    in.weekday = meshcom_settings.node_auday;
+    in.minuteOfDay = meshcom_settings.node_autime;
+    return true;
+}
+} // namespace
+
+int64_t fwNetNodeUtc(bool &ok)
+{
+    return schedNowUtc(ok);
+}
+
+bool fwNetSchedGet(FwSchedView &v)
+{
+    memset(&v, 0, sizeof(v));
+    FwSchedIn in;
+    SchedOff so;
+    schedFill(in, so, v.tag, v.simulated, v.jumped);
+    fwSchedCompute(in, v.out);
+    if (v.out.state == FWSCHED_NO_CANDIDATE)
+    {
+        v.tag[0] = '\0';
+        return false;
+    }
+    fwSchedFormatWhen(in, v.out.installUtc, v.when, sizeof(v.when));
+    // bench candidate or clock jump: the notice says so (both flags are false in a default build)
+    fwSchedNotice(in, v.out, v.text, sizeof(v.text), v.simulated || v.jumped);
+    return true;
+}
+
+void fwNetSchedTick(void)
+{
+    FwSchedIn in;
+    SchedOff so;
+    char tag[24];
+    bool sim, jumped;
+    FwSchedOut out;
+    schedFill(in, so, tag, sim, jumped);
+    fwSchedCompute(in, out);
+    if (out.state != FWSCHED_DUE)
+    {
+        s_dueLogged[0] = '\0';
+        return;
+    }
+    if (strncmp(s_dueLogged, tag, sizeof(s_dueLogged) - 1) == 0 && s_dueLogged[0] != '\0')
+        return;
+    copyStr(s_dueLogged, sizeof(s_dueLogged), tag);
+    auLog("[AU];sched;due;blocked;auto_install_off\n");
+}
+
+#if INSTRUMENT_ENABLED
+namespace
+{
+void schedIso(int64_t t, char *b, size_t n)
+{
+    int64_t y;
+    unsigned m, d;
+    fw_sched_detail::civilFromDays(fw_sched_detail::floorDiv(t, 86400), y, m, d);
+    const int s = (int)fw_sched_detail::floorMod(t, 86400);
+    snprintf(b, n, "%04d-%02u-%02u %02d:%02d", (int)y, m, d, s / 3600, (s % 3600) / 60);
+}
+} // namespace
+
+// `--autest` (INSTRUMENT builds): RAM only, cleared by a reboot. Moves the clock of the schedule evaluation and
+// injects a candidate release; the system clock, RTC, GPS and NTP are never touched. No install, no download.
+void fwNetAutest(const char *a)
+{
+    while (*a == ' ')
+        a++;
+    if (strncmp(a, "off", 3) == 0 && (a[3] == '\0' || a[3] == ' '))
+    {
+        s_simOn = false;
+        s_jumpS = 0;
+        s_dueLogged[0] = '\0';
+    }
+    else if (strncmp(a, "jump ", 5) == 0)
+    {
+        const char *p = a + 5;
+        while (*p == ' ')
+            p++;
+        if (p[0] == '0' && p[1] == '\0')
+            s_jumpS = 0;
+        else if (p[0] == '+' && p[1] >= '0' && p[1] <= '9')
+        {
+            int64_t n = 0;
+            const char *q = p + 1;
+            while (*q >= '0' && *q <= '9' && n < 100000)
+                n = n * 10 + (*q++ - '0');
+            const int64_t unit = (*q == 'd') ? 86400 : (*q == 'h') ? 3600 : (*q == 'm') ? 60 : 0;
+            if (unit == 0 || q[1] != '\0' || n >= 100000 || s_jumpS + n * unit > 3650LL * 86400)
+            {
+                auLog("[ERR];autest;jump <+Nd|+Nh|+Nm|0>, at most +3650d in total\n");
+                return;
+            }
+            s_jumpS += n * unit;
+        }
+        else
+        {
+            auLog("[ERR];autest;jump <+Nd|+Nh|+Nm|0>\n");
+            return;
+        }
+        s_dueLogged[0] = '\0';
+    }
+    else if (strncmp(a, "release ", 8) == 0)
+    {
+        int y, mo, d, h, mi, used = 0;
+        int64_t v = 0;
+        if (sscanf(a + 8, "%d-%d-%d %d:%d%n", &y, &mo, &d, &h, &mi, &used) != 5 || a[8 + used] != '\0' ||
+            !fwSchedParseUtc(y, mo, d, h, mi, v))
+        {
+            auLog("[ERR];autest;release YYYY-MM-DD HH:MM (UTC)\n");
+            return;
+        }
+        s_simOn = true;
+        s_simRel = v;
+        s_dueLogged[0] = '\0';
+    }
+    else if (a[0] != '\0' && strcmp(a, "status") != 0)
+    {
+        auLog("[ERR];autest;status | jump <+Nd|+Nh|+Nm|0> | release YYYY-MM-DD HH:MM | off\n");
+        return;
+    }
+
+    char clk[24], rel[24];
+    FwSchedView v;
+    fwNetSchedGet(v);
+    bool clkOk;
+    const int64_t nowUtc = schedNowUtc(clkOk);
+    if (clkOk)
+        schedIso(nowUtc + s_jumpS, clk, sizeof(clk));
+    else
+        copyStr(clk, sizeof(clk), "no-clock");
+    schedIso(s_simRel, rel, sizeof(rel));
+    if (s_simOn)
+        auLog("[AU];autest;clock;%s;jump_s;%ld;sim;on;release;%s\n", clk, (long)s_jumpS, rel);
+    else
+        auLog("[AU];autest;clock;%s;jump_s;%ld;sim;off\n", clk, (long)s_jumpS);
+    static const char *const stn[] = {"none", "clock", "waiting", "due"};
+    auLog("[AU];sched;state;%s;install;%s;left;%dd%dh;tag;%s\n", stn[v.out.state], v.when[0] ? v.when : "-",
+                  (int)v.out.daysLeft, (int)v.out.hoursLeft, v.tag[0] ? v.tag : "-");
+    if (v.text[0])
+        auLog("[AU];sched;notice;%s\n", v.text);
+}
+#endif
 
 bool fwNetStagedPending(void)
 {
@@ -1455,6 +2630,7 @@ bool fwNetLoadRecord(FwStageRecord &out)
     {
         p.remove(FWNET_KEY_REC);
         p.remove(FWNET_KEY_TRIES);
+        p.remove(FWNET_KEY_VPEND); // AU-30
         auLog("[AU];refuse;stalerec\n");
         // the cached "staged" flag must follow, or fwTick would hand over every second
         portENTER_CRITICAL(&s_mux);
@@ -1492,7 +2668,133 @@ void fwNetUnmarkHandover(void)
         return;
     if (p.isKey(FWNET_KEY_HAND))
         p.remove(FWNET_KEY_HAND);
+    if (p.isKey(FWNET_KEY_VFY)) // AU-30: an armed verify boot is withdrawn with the handover
+        p.remove(FWNET_KEY_VFY);
     p.end();
+}
+
+bool fwNetVerifyPending(const char *tag)
+{
+    char pend[24] = "";
+    Preferences p;
+    if (!p.begin(FWNET_NS, true))
+        return false;
+    if (p.isKey(FWNET_KEY_VPEND))
+        p.getString(FWNET_KEY_VPEND, pend, sizeof(pend));
+    p.end();
+    pend[sizeof(pend) - 1] = '\0';
+    return fwApplyNeedsVerifyBoot(tag, pend);
+}
+
+bool fwNetArmVerifyBoot(const char *tag)
+{
+    if (tag == nullptr || tag[0] == '\0')
+        return false;
+    Preferences p;
+    if (!p.begin(FWNET_NS, false))
+        return false;
+    const bool ok = p.putString(FWNET_KEY_VFY, tag) != 0;
+    p.end();
+    return ok;
+}
+
+// AU-30: early boot, before WiFi and BLE (the big D/IRAM block is still whole: 110,580 B on the T-Beam).
+FwVerifyBoot fwNetVerifyBoot(char *tagOut, size_t n)
+{
+    if (tagOut != nullptr && n > 0)
+        tagOut[0] = '\0';
+    char vfy[24] = "";
+    char pend[24] = "";
+    {
+        Preferences p;
+        if (!p.begin(FWNET_NS, false))
+            return FWVB_NONE;
+        if (!p.isKey(FWNET_KEY_VFY))
+        {
+            p.end();
+            return FWVB_NONE;
+        }
+        p.getString(FWNET_KEY_VFY, vfy, sizeof(vfy));
+        p.remove(FWNET_KEY_VFY); // consumed before the dry run: a crash in it cannot loop the boot
+        if (p.isKey(FWNET_KEY_VPEND))
+            p.getString(FWNET_KEY_VPEND, pend, sizeof(pend));
+        p.end();
+    }
+    vfy[sizeof(vfy) - 1] = '\0';
+    pend[sizeof(pend) - 1] = '\0';
+    if (tagOut != nullptr)
+        copyStr(tagOut, n, vfy);
+    const uint32_t fr = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const uint32_t bk = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const char *why = nullptr;
+    FwStageRecord rec;
+    memset(&rec, 0, sizeof(rec));
+    const bool haveRec = fwNetLoadRecord(rec);
+    const FwVerifyBootPlan plan = haveRec ? fwVerifyBootPlan(rec.tag, vfy, pend) : FWVBP_MISMATCH;
+    if (!haveRec)
+        why = "norecord";
+    else if (plan == FWVBP_MISMATCH)
+        why = "tag";
+    else if (plan == FWVBP_ALREADY)
+    {
+        // the record asked for is there but carries no verify mark: it is already verified (a verify boot that
+        // removed the mark and then could not hand over). Never drop a verified record: hand it over.
+        auLog("[AU];verify_boot;ok;%s;already\n", vfy);
+        return FWVB_OK;
+    }
+    else
+    {
+        // the same dry run as stageFinish, on the same private chip (armed for the record's stage area only)
+        Stage sg;
+        memset(&sg, 0, sizeof(sg));
+        sg.ota0 = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, nullptr);
+        sg.off = rec.off;
+        sg.dl.part = sg.ota0;
+        sg.dl.base = rec.off;
+        sg.dl.zlen = rec.zlen;
+        // internal RAM: the dry run reads flash with the cache off (see the TLS hook note: FWNET_BLK stays internal)
+        uint8_t *in = (uint8_t *)heap_caps_malloc(FWNET_BLK, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (in == nullptr)
+            why = "nomem";
+        else if (!stageFlashArm(sg.ota0, rec.off))
+            why = "noflash";
+        else
+        {
+            why = stageDryRun(sg, in, rec.ilen);
+            stageFlashDisarm();
+        }
+        heap_caps_free(in);
+    }
+    if (why == nullptr)
+    {
+        Preferences p;
+        if (p.begin(FWNET_NS, false))
+        {
+            p.remove(FWNET_KEY_VPEND);
+            p.end();
+        }
+        auLog("[AU];verify_boot;ok;%s;free;%u;blk;%u\n", vfy, (unsigned)fr, (unsigned)bk);
+        return FWVB_OK;
+    }
+    auLog("[AU];verify_boot;fail;%s;free;%u;blk;%u\n", why, (unsigned)fr, (unsigned)bk);
+    // as a dry run that failed inside the DOWNLOAD: no record and no reinstall guard for the tag (stageFinish writes
+    // "last" only with a proven record), and the reason in the status for the web page after this boot
+    fwNetClearRecord();
+    {
+        Preferences p;
+        if (p.begin(FWNET_NS, false))
+        {
+            if (p.isKey(FWNET_KEY_LAST))
+                p.remove(FWNET_KEY_LAST);
+            p.end();
+        }
+    }
+    portENTER_CRITICAL(&s_mux);
+    s_st.state = FWS_DONE_FAIL;
+    s_st.job = FWJ_DOWNLOAD;
+    copyStr(s_st.lastErr, sizeof(s_st.lastErr), why);
+    portEXIT_CRITICAL(&s_mux);
+    return FWVB_FAIL;
 }
 
 bool fwNetSafebootOld(void)
@@ -1633,7 +2935,7 @@ struct FwNetProbe
 {
     FwNetProbe()
     {
-        static volatile void *keep[] = {(void *)fwNetStart, (void *)fwNetGetStatus,
+        static volatile void *keep[] = {(void *)fwNetStart, (void *)fwNetGetStatus, (void *)fwNetSessionActive,
                                         (void *)fwNetStagedPending, (void *)fwNetLoadRecord,
                                         (void *)fwNetLastInstalledTag};
         (void)keep;

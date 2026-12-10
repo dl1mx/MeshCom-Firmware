@@ -16,6 +16,8 @@
 #include "nbr_matrix.h"
 #include "nbr_views.h"
 #include "node_position.h"
+#include "pin_board.h"
+#include "gpio_control.h"
 #include "radio_units.h"
 #include "rm_au.h"
 #include "rm_commands.h"
@@ -25,7 +27,9 @@
 #include "txring_functions.h"
 #include "uptime_min.h"
 #if defined(NRF52_SERIES)
+#if HAS_NRF_ETH
 #include <RAK13800_W5100S.h> // IPAddress for nrf_eth.h
+#endif
 #include <nrf_eth.h>         // ethIsStaticConfigured()
 #endif
 #if defined(ENABLE_MSGSTORE)
@@ -95,13 +99,15 @@ static int execPos(char *res, size_t n)
     return done(res, n, body, rmFmtPos(body, sizeof(body), in));
 }
 
+
 static int execSens(char *res, size_t n)
 {
     // Presence = config flag AND driver detection (rmSensPresence, src/rm_format.h); never value != 0.
     // The BMP/BME flags only pick the I2C address, the chip (humidity only on a BME280) comes from
     // bmx_is_bme. Writers: src/esp32/esp32_main.cpp:4362-4407 (BMX280/AHT20/SHT21), src/bme680.cpp:156,
-    // BMP3 temperature src/esp32/loop_actions_esp32.cpp:131-135. bONEWIRE is claimed as T2 only
-    // (a DHT on that path writes node_temp/node_hum, a DS18B20 node_temp2: not distinguishable by flag, SENS-03).
+    // BMP3 temperature src/esp32/loop_actions_esp32.cpp:131-135. bONEWIRE alone claims nothing (SENS-03):
+    // the one-wire driver records its device, a DHT (dht_ok: last read valid) writes node_temp/node_hum and is reported as
+    // T/H, a DS18B20 (ds18_found, CRC-valid read) writes node_temp2 and is reported as T2.
     RmSensFlags f;
     memset(&f, 0, sizeof(f));
     f.bmpOn = bBMPON;
@@ -117,6 +123,8 @@ static int execSens(char *res, size_t n)
     f.bmp3On = bBMP3ON;
     f.bmp3Found = bmp3_found;
     f.oneWireOn = bONEWIRE;
+    f.oneWireDs18Found = ds18_found;
+    f.oneWireDhtFound = dht_ok;   // a valid read, not the driver's static DHT11 type (dht_found)
     RmSensIn in;
     memset(&in, 0, sizeof(in));
     rmSensPresence(f, in);
@@ -467,6 +475,54 @@ static int rdBlockcall(const RmCmd &c, char *res, size_t n)
     return done(res, n, body, rmFmtBlock(body, sizeof(body), csv));
 }
 
+// pins: the effective pin per function (0 = no pin); a function the build lacks reports 0 (wind: ESP32 only).
+static int rdPins(const RmCmd &c, char *res, size_t n)
+{
+    if (c.args[0] != '\0')
+        return 0; // write executor
+    int wind = 0;
+#if defined(ESP32) && defined(ENABLE_WIND) // same guard as the write side (writePins: err unsupported otherwise)
+    wind = pinBoardEffective(PIN_FN_WIND);
+#endif
+    int ow = 0, an = 0;
+#if defined(OneWire_GPIO)
+    ow = pinBoardEffective(PIN_FN_ONEWIRE);
+#endif
+#if defined(ANALOG_PIN)
+    an = pinBoardEffective(PIN_FN_ANALOG);
+#endif
+    char body[RM_FMT_BODY_MAX + 1];
+    return done(res, n, body, rmFmtPins(body, sizeof(body), ow, pinBoardEffective(PIN_FN_BUTTON), an, wind));
+}
+
+// gpio: master and the held pins as masks (ESP32 only, the glue lives in gpio_control.cpp).
+static int rdGpio(const RmCmd &c, char *res, size_t n)
+{
+    if (c.args[0] != '\0')
+        return 0; // write executor
+#if defined(ESP32)
+    GpioPinRow rows[50]; // offered pins: at most GPIO 0..48 on the S3
+    const size_t cnt = gpioCtlSnapshot(rows, sizeof(rows) / sizeof(rows[0]));
+    uint64_t outs = 0, ins = 0, lvl = 0;
+    for (size_t i = 0; i < cnt; i++)
+    {
+        if (rows[i].pin < 0 || rows[i].pin > 63 || rows[i].dir == GPIO_DIR_NONE)
+            continue;
+        const uint64_t bit = (uint64_t)1 << rows[i].pin;
+        if (rows[i].dir == GPIO_DIR_OUT)
+            outs |= bit;
+        else
+            ins |= bit;
+        if (rows[i].level > 0)
+            lvl |= bit;
+    }
+    char body[RM_FMT_BODY_MAX + 1];
+    return done(res, n, body, rmFmtGpio(body, sizeof(body), gpioCtlMaster(), outs, ins, lvl));
+#else
+    return fail(res, n, "unsupported");
+#endif
+}
+
 struct ReadRow
 {
     const char *name;
@@ -477,6 +533,7 @@ static constexpr ReadRow kReadRows[] = {
     {"radio", rdRadio}, {"name", rdName}, {"atxt", rdAtxt}, {"pos", rdPos},     {"sens", rdSens},
     {"mh", rdMh},       {"txq", rdTxq},   {"mbox", rdMbox}, {"maxhop", rdMaxhop},
     {"net", rdNet},     {"upd", rdUpd},   {"blockcall", rdBlockcall},
+    {"pins", rdPins},   {"gpio", rdGpio},
 };
 static_assert(rmRowsMatchList(kReadRows, rmKindIsRead), "kReadRows = READ and RW rows of rm_commands.h");
 

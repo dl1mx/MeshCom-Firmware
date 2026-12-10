@@ -10,7 +10,7 @@
 //
 // Writers: the server-selection sites (udp_functions.cpp startMeshComUDP(),
 // nrf_eth.cpp startUDP()/startFIXUDP()) and the server-frame parsers
-// (udp_frame_esp32.cpp, udp_frame_nrf52.cpp). Readers: web_functions.cpp,
+// (udp_frame.cpp). Readers: web_functions.cpp,
 // command_functions.cpp. Platform-neutral on purpose: compiled into the
 // native suite; the caller passes millis().
 #pragma once
@@ -37,6 +37,13 @@ void gwLinkNoteRx(uint32_t now_ms);
 // heartbeat watchdog's own timeout. Ages are wrap-safe (uint32_t subtraction).
 // Returns the number of characters written (excluding the NUL).
 size_t gwLinkFormat(char *buf, size_t len, bool gateway, bool hasIp, uint32_t now_ms);
+
+// True iff the MeshCom server really answers: gateway && hasIp && a destination
+// is chosen && a server frame was received <= 65 s ago (same age check as the
+// "connected" text of gwLinkFormat; wrap-safe). hasIp alone only says the
+// router is up, not the ISP (#1324): use this, not hasIp, to decide that the
+// server has a frame (msg_server flag, phone "server reached" ACK).
+bool gwLinkServerAlive(bool gateway, bool hasIp, uint32_t now_ms);
 
 #if defined(UNIT_TEST)
 void gwLinkResetForTest();

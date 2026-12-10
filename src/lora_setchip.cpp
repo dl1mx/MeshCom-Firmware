@@ -7,6 +7,7 @@
 #include "lora_syncword.h"   // one-byte -> SX126x two-byte sync word (nRF52)
 #include "radio_units.h"   // RF-01..RF-03 unit conversions
 #include "rf_pa.h"   // TBEAM1W-PWR-01: same PA setup as the boot path
+#include "tbeam1w_pa_cap.h"   // TBEAM1W-PWR-02: supply voltage cap (T-Beam 1W only)
 #include "country_profile.h"   // C5: the country table
 
 #if defined(EXTERNAL_RADIO)
@@ -164,6 +165,16 @@ int getCR()
     return rf_cr_info;
 }
 
+#if defined(BOARD_TBEAM_1W) && !defined(EXTERNAL_RADIO)
+// TBEAM1W-PWR-02: runtime band change -> only the output power is applied again (caller defers while a TX runs)
+void tbeam1wReapplyPower(void)
+{
+    const int16_t st = rfApplyOutputPower(radio, tbeam1wCappedPower(getPower()));
+    if (st == RADIOLIB_ERR_INVALID_OUTPUT_POWER)
+        Serial.println(F("[LoRa]...TX power re-apply failed (invalid output power)"));
+}
+#endif
+
 int8_t getPower()
 {
     int power = meshcom_settings.node_power;
@@ -207,6 +218,13 @@ int getMOD()
 void lora_setcountry(int iCtry)
 {
     float dec_bandwith = 0;
+
+    // RF-EU-RETIRE-01: EU (0) runs as EU8, and the stored code follows.
+    if(countryCanonical(iCtry) != iCtry)
+    {
+        iCtry = countryCanonical(iCtry);
+        meshcom_settings.node_country = iCtry;
+    }
 
     CountryProfile p;
 
@@ -575,7 +593,7 @@ bool lora_setchip_new(float rf_freq, float rf_bw, int rf_sf, int rf_cr, int rf_s
     if(bLORADEBUG)
         Serial.printf("[LoRa]...RF_POWER: %d dBm\n", tx_power);
 
-    if (rfApplyOutputPower(radio, tx_power) == RADIOLIB_ERR_INVALID_OUTPUT_POWER)
+    if (rfApplyOutputPower(radio, tbeam1wCappedPower(tx_power)) == RADIOLIB_ERR_INVALID_OUTPUT_POWER)
     {
         Serial.println(F("Selected output power is invalid for this module!"));
         return false;
