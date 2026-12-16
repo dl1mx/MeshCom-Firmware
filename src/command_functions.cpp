@@ -1,8 +1,10 @@
 //2025-09-16 23:036
+#include <stdarg.h>   // CMD-REFUSE-01: cmdRefuse()
 #include "command_functions.h"
 #include "posinfo_next.h"   // POSINFO-NEXT-01: clamped NEXT countdown
 #include "uptime_min.h"   // wrap-safe 16-bit uptime minutes (NBR stamps)
 #include "clock_valid.h"   // LIVE-HAZ-01: build-year clock validity
+#include "auto_reboot.h"   // #1395: announce-once auto-reboot plan
 #include "num_parse.h"     // LIVE-HAZ-01 W7: mcDtValid
 #include "netmode_label.h" // RAK-NETMODE-01: --info NETWORK label
 #include "capture_functions.h"
@@ -36,6 +38,7 @@
 #include "instrument_probe.h" // TEMPORARY -- OTA-LOWHEAP-01 function heap probes
 #include "instrument_heaptrace.h" // TEMPORARY -- OTA-LOWHEAP-01 serial allocation trace (--heaptrace mark)
 #endif
+#include "instrument_heapmark.h" // AU-33 --heapmarks (boot heap marks); inline no-ops off ESP32/INSTRUMENT
 #include "batt_functions.h"
 #include "batt_info.h"       // --info battery line: factor vs multiplier
 #include "nbr_matrix.h"
@@ -176,12 +179,16 @@ extern TinyGPSPlus gps;
 #ifdef ESP32
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
+#include <esp_task_wdt.h>
 #endif
 
 // T114-DARK-01: --theme on the T114 reuses the T-Deck parser (pure header) and redraws the GPS page
 #if defined(HAS_TFT_114)
 #include <t-deck/tdeck_palette.h>
 #include "t114_gps_page.h"
+#include "t114_pos_list.h"
+#include "t114_dm_list.h"
+#include "t114_wx_page.h"
 #endif
 
 // libs for T-Deck view refresh
@@ -269,6 +276,26 @@ static bool applinkPasswordSet(void)
     return false;
 }
 
+#endif
+
+// "--applink on" refusal reason, NULL when it would go through. One text for the console and the web switch
+// (setparam "why"), so the web page can say why instead of "Value could not be set."
+const char *applinkOnRefusal(void)
+{
+#if !defined(HAS_APPLINK)
+    return "AppLink not available on this board";
+#else
+    if(!applinkPasswordSet())
+        return "AppLink needs a password: set it first (Remote Admin, Password, or --passwd)";
+#if defined(NRF52_SERIES)
+    if(bEXTUDP)
+        return "RAK: --extudp off first (4 Ethernet sockets)";
+#endif
+    return NULL;
+#endif
+}
+
+#if defined(HAS_APPLINK)
 // --applink [on|off] from the phone: the resulting state as one JSON register frame.
 static void sendApplinkJson(void)
 {
@@ -282,6 +309,25 @@ static void sendApplinkJson(void)
     sendBleJsonRegister(aldoc);
 }
 #endif
+
+// The AppLink state as the web Info shows it. A cleared password keeps the "on" setting (contract state nopw,
+// it resumes once a password is set), so "on" alone read as running.
+const char *applinkStateLabel(void)
+{
+#if !defined(HAS_APPLINK)
+    return "off";
+#else
+    if(!bAPPLINK)
+        return "off";
+    if(!applinkPasswordSet())
+        return "on, stopped: no password";
+#if defined(NRF52_SERIES)
+    if(bEXTUDP)
+        return "on, stopped: ext UDP on";
+#endif
+    return "on";
+#endif
+}
 
 // Both the case-insensitive compare and the matching rule now live in
 // src/command_match.h so that native_command_match can test them; this file
@@ -336,12 +382,6 @@ bool auRebootToSafeboot(void)
         Serial.printf("[ERR];safeboot;bootloader_dio;renew with the web flasher\n");
         return false;
     }
-    if((bWEBSERVER || bGATEWAY) && meshcom_settings.node_hasIPaddress)
-        startDisplay((char*)"OTA using WiFi", meshcom_settings.node_ip, meshcom_settings.node_gw);
-    else
-        startDisplay((char*)"OTA starting as AP", (char*)"192.168.4.1", (char*)"255.255.255.0");
-
-    delay(2000);
     const esp_partition_t* partition = esp_partition_find_first(esp_partition_type_t::ESP_PARTITION_TYPE_APP, esp_partition_subtype_t::ESP_PARTITION_SUBTYPE_APP_FACTORY, "safeboot");
     if (!partition)
         return false;
@@ -350,6 +390,17 @@ bool auRebootToSafeboot(void)
     // would reboot into the app again and, with a staged record, hand over again at every boot.
     if (esp_ota_set_boot_partition(partition) != ESP_OK)
         return false;
+    // The display comes after the boot switch and nothing blocks. On e-paper boards startDisplay() runs a full plus
+    // a fast panel refresh (several seconds, busy wait with yield() only); the old order (display, a blocking 2 s
+    // wait, then the switch) let the 5 s loop watchdog abort the node before the switch, so it came back in the
+    // app. Now even a watchdog reset lands in Safeboot. The e-paper keeps the text without power.
+    esp_task_wdt_reset();
+    if((bWEBSERVER || bGATEWAY) && meshcom_settings.node_hasIPaddress)
+        startDisplay((char*)"OTA using WiFi", meshcom_settings.node_ip, meshcom_settings.node_gw);
+    else
+        startDisplay((char*)"OTA starting as AP", (char*)"192.168.4.1", (char*)"255.255.255.0");
+    esp_task_wdt_reset();
+
     applinkCloseEx(1001, "ota", 0, NULL, NULL);   // AppLink: bye, the reboot into safeboot is certain now (waits for the bye to leave)
     loopCrumbClear();   // INS-05: deliberate reboot into safeboot
     esp_restart();
@@ -721,6 +772,8 @@ static const ToggleRow COMMAND_TOGGLES[] =
     { "--gateway off",        &bGATEWAY,             &meshcom_settings.node_sset,     0xFFFFEFFF,   0x00000000,   tg_post_gateway,               TG_DIRTY_NODE,   TG_SAVE | TG_BRETURN },
     { "--ackinfo on",         &bAckInfo,             nullptr,                         0xFFFFFFFF,   0x00000000,   nullptr,                       TG_DIRTY_NONE,   TG_FLAG_TRUE | TG_BLE_ECHO },
     { "--ackinfo off",        &bAckInfo,             nullptr,                         0xFFFFFFFF,   0x00000000,   nullptr,                       TG_DIRTY_NONE,   TG_BLE_ECHO },
+    { "--applinkdebug on",    &bAPPLINKDEBUG,        nullptr,                         0xFFFFFFFF,   0x00000000,   nullptr,                       TG_DIRTY_NONE,   TG_FLAG_TRUE | TG_BLE_ECHO },
+    { "--applinkdebug off",   &bAPPLINKDEBUG,        nullptr,                         0xFFFFFFFF,   0x00000000,   nullptr,                       TG_DIRTY_NONE,   TG_BLE_ECHO },
     { "--webserver off",      &bWEBSERVER,           &meshcom_settings.node_sset2,    0xFFFFFFBF,   0x00000000,   nullptr,                       TG_DIRTY_NODE,   TG_SAVE | TG_BRETURN },
     { "--mesh on",            &bMESH,                &meshcom_settings.node_sset2,    0xFFFFFFDF,   0x00000000,   nullptr,                       TG_DIRTY_NODE,   TG_SAVE | TG_BRETURN | TG_FLAG_TRUE },
     { "--mesh off",           &bMESH,                &meshcom_settings.node_sset2,    0xFFFFFFFF,   0x0020,       nullptr,                       TG_DIRTY_NODE,   TG_SAVE | TG_BRETURN },
@@ -1047,6 +1100,37 @@ void commandAction(char *msg_text, int iphone, bool rxFromPhone)
     bRxFromPhone = false;
 }
 
+// CMD-REFUSE-01: true while commandAction() runs a command that came over the phone link (BLE or App Link).
+// printfdeb() reaches serial and the net console only, so without this a phone never learns why a value was refused.
+static bool s_cmdFromPhone = false;
+
+// Phone half of a refusal: the text as a "response" frame; trailing newline dropped in place (no second buffer
+// on the deep commandAction stack).
+static void cmdRefusePhone(char *text)
+{
+    if(!s_cmdFromPhone)
+        return;
+
+    size_t n = strlen(text);
+    while(n > 0 && (text[n - 1] == '\n' || text[n - 1] == '\r'))
+        text[--n] = '\0';
+    addBLECommandBack(text);
+}
+
+// CMD-REFUSE-01: a refused argument (out of range, not a number) is told on serial/console AND to the phone.
+static void cmdRefuse(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void cmdRefuse(const char *fmt, ...)
+{
+    char buf[160];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+
+    printfdeb("%s", buf);
+    cmdRefusePhone(buf);
+}
+
 /**
  * D2-07: one wording for "that argument was not a number", used by every setter.
  *
@@ -1057,7 +1141,7 @@ void commandAction(char *msg_text, int iphone, bool rxFromPhone)
  */
 static void cmdArgNotNumber(const char *label, const char *arg)
 {
-    printfdeb("%s: <%s> is not a number\n", label, arg);
+    cmdRefuse("%s: <%s> is not a number\n", label, arg);
 }
 
 // DRY-01: the one own-position setter behind --setlat/--setlon/--setalt, the BLE phone frames and the
@@ -1131,6 +1215,17 @@ static void cmdPosRange(const char *label, const char *range, const char *msg_te
     }
 }
 
+// #1395: arm the console auto-reboot (rebootAuto deadline, last arm wins) and tell the real delay once per command line.
+static void armAutoReboot(uint32_t delay_ms, bool announce)
+{
+    static uint32_t s_announcedAt = 0;   // deadline of the last announced arm
+    uint32_t deadline = (uint32_t)rebootAuto;
+    const bool print = autoRebootArm(&deadline, &s_announcedAt, (uint32_t)millis(), delay_ms, announce);
+    rebootAuto = deadline;
+    if(print)
+        printfdeb("Auto. Reboot after %u sec.", (unsigned)((delay_ms + 999) / 1000));
+}
+
 // Auto-reboot after a --setown* change once ip/gw/ms are either all set or all empty (the setown* rungs).
 static void cmdOwnNetRebootCheck()
 {
@@ -1138,8 +1233,7 @@ static void cmdOwnNetRebootCheck()
        (strlen(meshcom_settings.node_ownip) < 7 && strlen(meshcom_settings.node_owngw) < 7 && strlen(meshcom_settings.node_ownms) < 7))
     {
         #if !defined(BOARD_T_DECK) && !defined(BOARD_T_DECK_PLUS)
-        printfdeb("Auto. Reboot after 15 sec.");
-        rebootAuto = millis() + 15 * 1000;
+        armAutoReboot(15000, true);
         #endif
     }
 }
@@ -1151,8 +1245,7 @@ inline void cmdWifiRebootCheck()
        (strlen(meshcom_settings.node_pwd) == 0 && strlen(meshcom_settings.node_ssid) == 0))
     {
         #if !defined(BOARD_T_DECK) && !defined(BOARD_T_DECK_PLUS)
-        printfdeb("Auto. Reboot after 15 sec.");
-        rebootAuto = millis() + 15 * 1000;
+        armAutoReboot(15000, true);
         #endif
     }
 }
@@ -1179,7 +1272,7 @@ static void cmdSetHamnetOnly(int mode, bool ble, const char *msg_text)
     save_settings();
 
     #if !defined(BOARD_T_DECK) && !defined(BOARD_T_DECK_PLUS)
-    rebootAuto = millis() + 5 * 1000;
+    armAutoReboot(5000, false);
     #endif
 }
 
@@ -1192,6 +1285,15 @@ static void cmdSetHamnetOnly(int mode, bool ble, const char *msg_text)
 
 void commandAction(char *umsg_text, bool ble)
 {
+    // CMD-REFUSE-01: refusals of this command go back to the phone when it came from there; restored on return
+    // (a nested call from a button or RM must not clear the flag of the command around it).
+    struct CmdPhoneScope
+    {
+        bool prev;
+        explicit CmdPhoneScope(bool b) : prev(s_cmdFromPhone) { s_cmdFromPhone = b; }
+        ~CmdPhoneScope() { s_cmdFromPhone = prev; }
+    } cmdPhoneScope(ble);
+
     // -info
     // -set-owner
 
@@ -1697,7 +1799,7 @@ void commandAction(char *umsg_text, bool ble)
         printfdeb("...starte in den UF2-Bootloader, Board meldet sich als USB-Laufwerk\n");
 
         bEnterDfu = true;
-        rebootAuto = millis() + 2000;   // 2 s, damit BLE/Seriell die Quittung noch senden
+        armAutoReboot(2000, false);   // 2 s, damit BLE/Seriell die Quittung noch senden
 
         return;
     }
@@ -1956,6 +2058,7 @@ void commandAction(char *umsg_text, bool ble)
             printdeb("--aprswx on/off         APRS-IS weather over Wi-Fi (--aprswx = status)\n--aprswxint 10          minutes between reports (5..1440)\n--aprswxcall X          WX call-SSID, required, not the node call (- = clear)\n--aprsis server H|port P|pass N   APRS-IS server/port/passcode\n--sendaprswx            send one report now\n");
             #endif
             printdeb("--gpiocontrol on/off    free GPIO control master (ESP32)\n--gpio list            free GPIOs and levels\n--gpio 13 on/off/in/release  drive, read, free a pin\n");
+            printdeb("--tempswap on/off       main sensor as outdoor /O=\n");
             #if defined(LPS33)
             printdeb("--lps33 on/off          LPS33\n");
             #endif
@@ -2018,7 +2121,7 @@ void commandAction(char *umsg_text, bool ble)
             #endif
             delay(100);
 
-            printdeb("\n== Debug ==\n--debug on/off          debug output\n--debug csv/man         output format\n--debug en/de           output language\n--bledebug on/off       BLE debug\n--loradebug on/off      LoRa debug\n--txcapture on/off      TX capture\n--nbrdebug on/off       neighbour debug\n--viadebug on/off       via debug\n--wxdebug on/off        weather debug\n--gpsdebug on/off       GPS debug (also 2/0)\n--gpsfilter on/off      GPS position filter (not saved)\n--ackinfo on/off        show who ACKed (not saved)\n--setinfo on/off        LoRa info lines on serial\n--setcont on/off        verbose serial output\n--setretx on/off        retransmit info on serial\n--setlog on/off/<call>  log one callsign\n");
+            printdeb("\n== Debug ==\n--debug on/off          debug output\n--debug csv/man         output format\n--debug en/de           output language\n--bledebug on/off       BLE debug\n--loradebug on/off      LoRa debug\n--txcapture on/off      TX capture\n--nbrdebug on/off       neighbour debug\n--viadebug on/off       via debug\n--wxdebug on/off        weather debug\n--gpsdebug on/off       GPS debug (also 2/0)\n--gpsfilter on/off      GPS position filter (not saved)\n--ackinfo on/off        show who ACKed (not saved)\n--applinkdebug on/off   AppLink login/session log (not saved)\n--setinfo on/off        LoRa info lines on serial\n--setcont on/off        verbose serial output\n--setretx on/off        retransmit info on serial\n--setlog on/off/<call>  log one callsign\n");
             #if defined(ENABLE_SOFTSER)
             printdeb("--softser on/off        soft serial\n--softser send          soft serial send\n--softser app/app0      soft serial app\n--softser baud 9600     soft serial baud\n--softser rxpin 99      soft serial RX pin\n--softser txpin 99      soft serial TX pin\n--softser fixpegel 9.9  fixed level\n--softser fixpegel2 9.9 fixed level 2\n--softser fixtemp 9.9   fixed temperature\n--softserdebug on/off   soft serial debug\n--softserread on/off    show soft serial RX\n");
             #endif
@@ -2040,6 +2143,9 @@ void commandAction(char *umsg_text, bool ble)
             printdeb("--redrawlog on/off/refr/obj, --uistat, --tab list/<n>, --drawer on/off, --playtone start/msg/<file>, --tft on/off/state, --screencrc\n--spitrace on/off, --touch tap <x> <y> [ms] / down <x> <y> / up\n");
             #endif
             printdeb("--ntpsync  request an immediate NTP refresh now\n--battprobe [n]  raw battery divider ADC capture, n cycles 1-10 (~7.5 s each)\n\n");
+            #if defined(ESP32)   // the marks exist only on ESP32 (src/instrument_heapmark.h)
+            printdeb("--heapmarks  replay the [HMARK] internal-heap marks of the boot steps and tasks, then a fresh mark (AU-33)\n");
+            #endif
             printdeb("--udphold [status|outage on|off]  server outage hold ring, outage = behave as if the server were dead\n");
             #if MC_HAS_U8G2
             printdeb("--oledtext [-10] [-t<s>] <text>  show UTF-8 test text on the OLED (fold + fonts as messages; -10 = 10x20; held 60 s or -t<s>), no TX\n");
@@ -2817,7 +2923,7 @@ void commandAction(char *umsg_text, bool ble)
         save_settings();
 
         #if !defined(BOARD_T_DECK) && !defined(BOARD_T_DECK_PLUS)
-        rebootAuto = millis() + 5 * 1000; // 5 Sekunden
+        armAutoReboot(5000, false); // 5 Sekunden
         #endif
 
         return;
@@ -2837,7 +2943,7 @@ void commandAction(char *umsg_text, bool ble)
         save_settings();
 
         #if !defined(BOARD_T_DECK) && !defined(BOARD_T_DECK_PLUS)
-        rebootAuto = millis() + 5 * 1000; // 5 Sekunden
+        armAutoReboot(5000, false); // 5 Sekunden
         #endif
 
         return;
@@ -3151,7 +3257,7 @@ void commandAction(char *umsg_text, bool ble)
 
         if(setres == CMD_SET_RANGE)
         {
-            printfdeb("windpin %i out of range (0..48), ignored\n", iVar);
+            cmdRefuse("windpin %i out of range (0..48), ignored\n", iVar);
             return;
         }
 
@@ -3195,7 +3301,7 @@ void commandAction(char *umsg_text, bool ble)
 
         if(setres == CMD_SET_RANGE)
         {
-            printfdeb("windcal %.2f out of range (0.1..100 km/h per Hz), ignored\n", fVar);
+            cmdRefuse("windcal %.2f out of range (0.1..100 km/h per Hz), ignored\n", fVar);
             return;
         }
 
@@ -3237,7 +3343,7 @@ void commandAction(char *umsg_text, bool ble)
 
         if(setres == CMD_SET_RANGE)
         {
-            printfdeb("aprswxint %i out of range (5..1440 min), ignored\n", iVar);
+            cmdRefuse("aprswxint %i out of range (5..1440 min), ignored\n", iVar);
             return;
         }
 
@@ -3320,7 +3426,7 @@ void commandAction(char *umsg_text, bool ble)
 
         if(setres == CMD_SET_RANGE)
         {
-            printfdeb("aprsis port %i out of range (1..65535), ignored\n", iVar);
+            cmdRefuse("aprsis port %i out of range (1..65535), ignored\n", iVar);
             return;
         }
 
@@ -3395,6 +3501,23 @@ void commandAction(char *umsg_text, bool ble)
         return;
     }
     #endif
+    else
+    if(commandCheck(msg_text+2, (char*)"tempswap on") == 0 || commandCheck(msg_text+2, (char*)"tempswap off") == 0)
+    {
+        // TEMP-SWAP-01: main sensor temperature as outdoor /O=, DS18B20 as indoor /T= (every board)
+        meshcom_settings.node_temp_swap = (commandCheck(msg_text+2, (char*)"tempswap on") == 0) ? 1 : 0;
+
+        if(ble)
+        {
+            bSensSetting = true;
+        }
+
+        printfdeb("\ntempswap: %s\n", meshcom_settings.node_temp_swap ? "on" : "off");
+
+        bReturn = true;
+
+        save_settings();
+    }
 #ifdef OneWire_GPIO
     else
     if(commandCheck(msg_text+2, (char*)"onewire on") == 0)
@@ -3451,7 +3574,7 @@ void commandAction(char *umsg_text, bool ble)
 
         if(setres == CMD_SET_RANGE)
         {
-            printfdeb("onewire gpio %i out of range (0..99), ignored\n", iVar);
+            cmdRefuse("onewire gpio %i out of range (0..99), ignored\n", iVar);
             return;
         }
 
@@ -3501,7 +3624,7 @@ void commandAction(char *umsg_text, bool ble)
 
         if(setres == CMD_SET_RANGE || !dht_type_valid(idht))
         {
-            printfdeb("dht type must be 11 or 22, ignored\n");
+            cmdRefuse("dht type must be 11 or 22, ignored\n");
             return;
         }
 
@@ -3638,8 +3761,8 @@ void commandAction(char *umsg_text, bool ble)
         if(bGATEWAY)
         {
             #if !defined(BOARD_T_DECK) && !defined(BOARD_T_DECK_PLUS)
-            printfdeb("Gateway lab %s. Auto. Reboot after 5 sec.", meshcom_settings.node_gwlab);
-            rebootAuto = millis() + 5 * 1000; // 5 Sekunden
+            printfdeb("Gateway lab %s. ", meshcom_settings.node_gwlab);
+            armAutoReboot(5000, true); // 5 Sekunden
             #endif
         }
     }
@@ -3683,8 +3806,7 @@ void commandAction(char *umsg_text, bool ble)
         if(bGATEWAY)
         {
             #if !defined(BOARD_T_DECK) && !defined(BOARD_T_DECK_PLUS)
-            printfdeb("Auto. Reboot after 5 sec.");
-            rebootAuto = millis() + 5 * 1000; // 5 Sekunden
+            armAutoReboot(5000, true); // 5 Sekunden
             #endif
         }
     }
@@ -3838,28 +3960,14 @@ void commandAction(char *umsg_text, bool ble)
     // Boards without AppLink (T114, T-Echo: no WiFi, no Ethernet) answer "not available" (operator 2026-11-21).
     if(commandCheck(msg_text+2, (char*)"applink on") == 0)
     {
+        const char *_alWhy = applinkOnRefusal();
         #if !defined(HAS_APPLINK)
-        printfdeb("...AppLink not available on this board\n");
+        printfdeb("...%s\n", _alWhy);
         #else
-        bool _pwEmpty = true;
-        for(size_t _i = 0; _i < sizeof(meshcom_settings.node_passwd) && meshcom_settings.node_passwd[_i] != 0x00; _i++)
+        if(_alWhy != NULL)
         {
-            if(meshcom_settings.node_passwd[_i] != ' ')
-            {
-                _pwEmpty = false;
-                break;
-            }
+            printfdeb("...%s\n", _alWhy);
         }
-        if(_pwEmpty)
-        {
-            printfdeb("...AppLink needs a password: set --passwd first\n");
-        }
-        #if defined(NRF52_SERIES)
-        else if(bEXTUDP)
-        {
-            printfdeb("...RAK: --extudp off first (4 Ethernet sockets)\n");
-        }
-        #endif
         else
         {
             bAPPLINK = true;
@@ -4254,8 +4362,7 @@ void commandAction(char *umsg_text, bool ble)
         save_settings();
 
         #if !defined(BOARD_T_DECK) && !defined(BOARD_T_DECK_PLUS)
-        printfdeb("Auto. Reboot after 5 sec.");
-        rebootAuto = millis() + 5 * 1000; // 5 Sekunden
+        armAutoReboot(5000, true); // 5 Sekunden
         #endif
 
     }
@@ -4276,8 +4383,7 @@ void commandAction(char *umsg_text, bool ble)
         save_settings();
 
         #if !defined(BOARD_T_DECK) && !defined(BOARD_T_DECK_PLUS)
-        printfdeb("Auto. Reboot after 5 sec.");
-        rebootAuto = millis() + 5 * 1000; // 5 Sekunden
+        armAutoReboot(5000, true); // 5 Sekunden
         #endif
     }
     #endif
@@ -4678,7 +4784,7 @@ void commandAction(char *umsg_text, bool ble)
 
         if(setres == CMD_SET_RANGE)
         {
-            printfdeb("tempoff in %.1f out of range (-50..50 °C), ignored\n", fVar);
+            cmdRefuse("tempoff in %.1f out of range (-50..50 °C), ignored\n", fVar);
             return;
         }
 
@@ -4700,7 +4806,7 @@ void commandAction(char *umsg_text, bool ble)
 
         if(setres == CMD_SET_RANGE)
         {
-            printfdeb("tempoff out %.1f out of range (-50..50 °C), ignored\n", fVar);
+            cmdRefuse("tempoff out %.1f out of range (-50..50 °C), ignored\n", fVar);
             return;
         }
 
@@ -4901,7 +5007,7 @@ void commandAction(char *umsg_text, bool ble)
         save_settings();
 
         #if !defined(BOARD_T_DECK) && !defined(BOARD_T_DECK_PLUS)
-        rebootAuto = millis() + 15 * 1000; // 15 Sekunden
+        armAutoReboot(15000, false); // 15 Sekunden
         #endif
         
         return;
@@ -5055,7 +5161,7 @@ void commandAction(char *umsg_text, bool ble)
 
         if(setres == CMD_SET_RANGE)
         {
-            printfdeb("beep pin %i out of range (0..48), ignored\n", iVar);
+            cmdRefuse("beep pin %i out of range (0..48), ignored\n", iVar);
             return;
         }
 
@@ -5082,7 +5188,7 @@ void commandAction(char *umsg_text, bool ble)
 
         if(setres == CMD_SET_RANGE)
         {
-            printfdeb("beep led %i out of range (0..48), ignored\n", iVar);
+            cmdRefuse("beep led %i out of range (0..48), ignored\n", iVar);
             return;
         }
 
@@ -5150,7 +5256,7 @@ void commandAction(char *umsg_text, bool ble)
 
         if(setres == CMD_SET_RANGE)
         {
-            printfdeb("beep time %i out of range (10..3600 s), ignored\n", iVar);
+            cmdRefuse("beep time %i out of range (10..3600 s), ignored\n", iVar);
             return;
         }
 
@@ -5169,7 +5275,7 @@ void commandAction(char *umsg_text, bool ble)
 
         if(setres == CMD_SET_RANGE)
         {
-            printfdeb("beep emgrp %i out of range (0..99999), ignored\n", iVar);
+            cmdRefuse("beep emgrp %i out of range (0..99999), ignored\n", iVar);
             return;
         }
 
@@ -5302,7 +5408,7 @@ void commandAction(char *umsg_text, bool ble)
 
         if(res == CMD_SET_RANGE)
         {
-            printfdeb("mtu %i not between 1280 and 1500, ignored\n", iVar);
+            cmdRefuse("mtu %i not between 1280 and 1500, ignored\n", iVar);
 
             if(ble)
             {
@@ -5381,7 +5487,7 @@ void commandAction(char *umsg_text, bool ble)
 
             save_settings();
 
-            rebootAuto = millis() + 5000;
+            armAutoReboot(5000, false);
 
             bReturn = true;
         }
@@ -5395,7 +5501,7 @@ void commandAction(char *umsg_text, bool ble)
 
             save_settings();
 
-            rebootAuto = millis() + 5000;
+            armAutoReboot(5000, false);
 
             bReturn = true;
         } 
@@ -5458,8 +5564,7 @@ void commandAction(char *umsg_text, bool ble)
         save_settings();
 
         #if !defined(BOARD_T_DECK) && !defined(BOARD_T_DECK_PLUS)
-        printfdeb("Auto. Reboot after 15 sec.");
-        rebootAuto = millis() + 5 * 1000; // 5 Sekunden
+        armAutoReboot(5000, true); // 5 Sekunden
         #endif
     }
     else
@@ -5478,7 +5583,7 @@ void commandAction(char *umsg_text, bool ble)
         save_settings();
 
         #if !defined(BOARD_T_DECK) && !defined(BOARD_T_DECK_PLUS)
-        rebootAuto = millis() + 5 * 1000; // 5 Sekunden
+        armAutoReboot(5000, false); // 5 Sekunden
         #endif
     }
     else
@@ -5939,8 +6044,7 @@ void commandAction(char *umsg_text, bool ble)
             save_settings();
 
             #if !defined(BOARD_T_DECK) && !defined(BOARD_T_DECK_PLUS)
-            printfdeb("Auto. Reboot after 15 sec.");
-            rebootAuto = millis() + 15 * 1000; // 15 Sekunden
+            armAutoReboot(15000, true); // 15 Sekunden
             #endif
         }
         
@@ -5955,7 +6059,7 @@ void commandAction(char *umsg_text, bool ble)
 
         if(iVar < 2 || iVar > 20)
         {
-            printfdeb("wifitxpower %i not between 2dBm and max 20 dBm\n", iVar);
+            cmdRefuse("wifitxpower %i not between 2dBm and max 20 dBm\n", iVar);
         }
         else
         {
@@ -5966,8 +6070,7 @@ void commandAction(char *umsg_text, bool ble)
             save_settings();
             
             #if !defined(BOARD_T_DECK) && !defined(BOARD_T_DECK_PLUS)
-            printfdeb("Auto. Reboot after 15 sec.");
-            rebootAuto = millis() + 15 * 1000; // 15 Sekunden
+            armAutoReboot(15000, true); // 15 Sekunden
             #endif
         }
 
@@ -5986,7 +6089,7 @@ void commandAction(char *umsg_text, bool ble)
 
         if(!maxHopTextValid(iVar))
         {
-            printfdeb("maxhop %i not between %i and %i\n", iVar, MAXHOP_TEXT_MIN, MAXHOP_TEXT_MAX);
+            cmdRefuse("maxhop %i not between %i and %i\n", iVar, MAXHOP_TEXT_MIN, MAXHOP_TEXT_MAX);
         }
         else
         {
@@ -6133,6 +6236,11 @@ void commandAction(char *umsg_text, bool ble)
         if(iVar < 1 || iVar > MSGSTORE_HOLD_MAX_H)
         {
             Serial.printf("[ERR];storetime;%d not between 1 and %d\n", iVar, MSGSTORE_HOLD_MAX_H);
+            {
+                char why[64];
+                snprintf(why, sizeof(why), "storetime %d not between 1 and %d", iVar, MSGSTORE_HOLD_MAX_H);
+                cmdRefusePhone(why);   // CMD-REFUSE-01
+            }
 
             return;
         }
@@ -6161,6 +6269,11 @@ void commandAction(char *umsg_text, bool ble)
         if(iVar < 1 || iVar > MSGSTORE_SLOTS_MAX)
         {
             Serial.printf("[ERR];storeslots;%d not between 1 and %d\n", iVar, MSGSTORE_SLOTS_MAX);
+            {
+                char why[64];
+                snprintf(why, sizeof(why), "storeslots %d not between 1 and %d", iVar, MSGSTORE_SLOTS_MAX);
+                cmdRefusePhone(why);   // CMD-REFUSE-01
+            }
 
             return;
         }
@@ -6577,6 +6690,14 @@ void commandAction(char *umsg_text, bool ble)
             fwNetSetHeapGateOverride((uint32_t)_hg);
             Serial.printf("[AU];heapgate;set;%lu\n", _hg);
         }
+        // bench only (AU-31): --update drynomem arms a RAM-only one-shot: the next stage's dry run is skipped and fails
+        // with nomem, so the deferral to a verify boot runs as for a real memory failure.
+        else
+        if(casecmp(_owner_c, (char*)"drynomem") == 0)
+        {
+            fwNetArmDryNomem();
+            Serial.printf("[AU];drynomem;armed\n");
+        }
         // bench only: --update bleguardcycle <n> runs n forced BLE stack deinit/reinit cycles (guard set and cleared),
         // one per second, from the update tick; prints [AU];bleguard;cycle;<i>;heap;<free>;blk;<largest>;resume;<0|1>
         // plus int/min/ablk/abytes/tasks/tmr_armed counters per cycle, and a baseline line with i=0 at the start.
@@ -6781,7 +6902,7 @@ void commandAction(char *umsg_text, bool ble)
 
         if(iVar < TX_POWER_MIN || iVar > TX_POWER_MAX)
         {
-            printfdeb("txpower %i dBm not between %i and max %i dBm\n", iVar, TX_POWER_MIN, TX_POWER_MAX);
+            cmdRefuse("txpower %i dBm not between %i and max %i dBm\n", iVar, TX_POWER_MIN, TX_POWER_MAX);
         }
         else
         {
@@ -7210,7 +7331,7 @@ void commandAction(char *umsg_text, bool ble)
     #if defined(HAS_TFT_114)
     // T114-DARK-01 (D1): --theme auto|dark|light on the T114. Same parser as the T-Deck (tdeck_theme_parse,
     // exact lower case); auto = light (no light sensor). Stored as node_sset2 0x2000 (set = dark), applied
-    // live: the GPS page is redrawn, a clock/status page on the next draw.
+    // live: an open button page is redrawn, a clock/status page on the next draw.
     if(commandCheck(msg_text+2, (char*)"theme ") == 0)
     {
         char arg[16];
@@ -7233,11 +7354,20 @@ void commandAction(char *umsg_text, bool ble)
         else
             meshcom_settings.node_sset2 &= ~0x2000;
         save_settings();
-        if(t114GpsPageActive())
-            t114GpsPageRedraw();
-        else
-            if(!bDisplayIsOff && iDisplayType != 0)
+        // redraw what is on screen; an off display is redrawn by the click that wakes it
+        if(!bDisplayIsOff)
+        {
+            if(t114GpsPageActive())
+                t114GpsPageRedraw();
+            else if(t114PosPageActive())
+                t114PosPageRedraw();
+            else if(t114DmPageActive())
+                t114DmPageRedraw();
+            else if(t114WxPageActive())
+                t114WxPageRedraw();
+            else if(iDisplayType != 0)
                 sendDisplayHead(false);
+        }
         // auto = light on the T114 (no light sensor): echo what is applied, the same word a later bare --theme prints
         printfdeb("[TFT];theme;%s;dark;%d\n", (t == THEME_AUTO) ? "auto (light)" : tdeck_theme_name((uint8_t)t), bDisplayDark ? 1 : 0);
         return;
@@ -7464,6 +7594,14 @@ void commandAction(char *umsg_text, bool ble)
     }
     else
     #endif
+    // --heapmarks: replay every [HMARK] boot/task heap mark kept since boot, then a fresh "now" mark. Before "heap".
+    if(commandCheck(msg_text+2, (char*)"heapmarks") == 0)
+    {
+        instrument_heapmark_dump();
+        instrument_heapmark("now");
+        return;
+    }
+    else
     // --heaplog <s>: [INSTR-HEAP] every s seconds (0 = off). Before "heap" on purpose.
     if(commandCheck(msg_text+2, (char*)"heaplog ") == 0)
     {
@@ -8809,6 +8947,8 @@ void commandAction(char *umsg_text, bool ble)
                 printfdeb("...NTC-TEMP: %.1f °C  ...FAN: %s\n", meshcom_settings.node_ntctemp, meshcom_settings.node_fanon ? "on" : "off");
             #endif
 
+            printfdeb("...TSWAP: %s\n", meshcom_settings.node_temp_swap ? "on" : "off");
+
             printfdeb("...TEMP: %.1f °C off %.3f\n...TOUT: %.1f °C off %.3f\n...HUM: %.1f %%rH\n...QFE: %.1f hPa\n...QNH: %.1f hPa\n...ALT asl: %i m\n...GAS: %.1f kΩ\n...eCO2: %.0f ppm\n", 
             meshcom_settings.node_temp, meshcom_settings.node_tempi_off, meshcom_settings.node_temp2, meshcom_settings.node_tempo_off, meshcom_settings.node_hum, meshcom_settings.node_press, meshcom_settings.node_press_asl, meshcom_settings.node_press_alt, meshcom_settings.node_gas_res, meshcom_settings.node_co2);
         }
@@ -9046,6 +9186,9 @@ void commandAction(char *umsg_text, bool ble)
             // F3: why the node last booted, readable over the net console too.
             printfdeb("...BOOT %s\n", loopCrumbBootSummary());
             #endif
+
+            if(rebootAuto != 0)
+                printfdeb("...REBOOT pending in %u s\n", (unsigned)autoRebootSecondsLeft((uint32_t)rebootAuto, (uint32_t)millis()));
             
             printfdeb("...DisplayInfo %s ...DisplayCont %s ...DisplyLog %s ...contrast %i ...ackinfo %s\n",
                 (bDisplayInfo?"on":"off"), (bDisplayCont?"on":"off"), (bDisplayLog?"on":"off"), meshcom_settings.node_contrast, (bAckInfo?"on":"off"));

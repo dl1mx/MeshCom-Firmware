@@ -25,6 +25,8 @@
 #include "applink_auth.h"
 #include "nbr_views.h"      // nbrHardwareName()
 #include "applink_conn.h"
+#include "applink_mdns.h"
+#include "applink_log.h"   // --applinkdebug lines
 #include "applink_ws.h"
 #include "configuration_global.h"   // SOURCE_VERSION, MAX_MSG_LEN_PHONE
 #include "meshcom_settings.h"
@@ -116,6 +118,28 @@ static bool ioRxHold(void *ctx)
     return hasMsgFromPhone;
 }
 
+// --applinkdebug: Serial.printf directly (alLog is throttled to one line per 2 s and would drop events)
+static AlRefuseLog s_refuse;
+
+static void ioOnAuthEvent(void *ctx, AlAuthEvent ev, uint32_t arg)
+{
+    int i = (int)(intptr_t)ctx;
+    if (!bAPPLINKDEBUG || i < 0 || i >= AL_SLOTS)
+        return;
+    char l[120];
+    size_t n = 0;
+    switch (ev)
+    {
+    case AL_EV_LOGIN_OK:         n = alLogLoginOk(l, sizeof(l), s_ip[i]); break;
+    case AL_EV_LOGIN_FAIL:       n = alLogLoginFail(l, sizeof(l), s_ip[i]); break;
+    case AL_EV_LOCKED_NOW:       n = alLogLockout(l, sizeof(l), s_ip[i], arg != 0); break;
+    case AL_EV_REFUSED_LOCKED:   n = alLogRefusedLocked(l, sizeof(l), &s_refuse, s_ip[i], arg, millis()); break;
+    case AL_EV_REFUSED_DISABLED: n = alLogRefusedDisabled(l, sizeof(l), s_ip[i]); break;
+    }
+    if (n)
+        Serial.printf("%s\n", l);
+}
+
 static void ioOnAuthed(void *ctx)
 {
     int i = (int)(intptr_t)ctx;
@@ -126,7 +150,15 @@ static void ioOnAuthed(void *ctx)
     // client receives no frames before its own hello re-claims PL_NET.
     int old = s_sessionIdx;
     if (old >= 0 && old != i && s_fd[old] >= 0)
+    {
+        if (bAPPLINKDEBUG)
+        {
+            char l[120];
+            alLogTakeover(l, sizeof(l), s_ip[old], s_ip[i]);
+            Serial.printf("%s\n", l);
+        }
         alConnCloseEx(&s_mem->conn[old], 4409, "takeover", 0, "lan", s_ip[i]);
+    }
     s_sessionIdx = i;
     s_authedAt[i] = millis();
 }
@@ -134,9 +166,14 @@ static void ioOnAuthed(void *ctx)
 static void ioOnClosed(void *ctx, bool wasAuthed)
 {
     int i = (int)(intptr_t)ctx;
-    (void)wasAuthed;
     if (i < 0 || i >= AL_SLOTS)
         return;
+    if (wasAuthed && bAPPLINKDEBUG && s_mem)
+    {
+        char l[120];
+        alLogClosed(l, sizeof(l), s_ip[i], s_mem->conn[i].st.last_close);
+        Serial.printf("%s\n", l);
+    }
     s_fd[i] = -1;
     if (s_sessionIdx == i)
     {
@@ -173,6 +210,7 @@ static void makeIo(int i, AlConnIo *io)
     io->onFrame = ioOnFrame;
     io->onAuthed = ioOnAuthed;
     io->onClosed = ioOnClosed;
+    io->onAuthEvent = ioOnAuthEvent;
     io->history = alIoHistory;
     io->histBounds = alIoHistBounds;
     io->rxHold = ioRxHold;
@@ -400,10 +438,25 @@ static void acceptClients()
     }
 }
 
+// #1398: the last applied mDNS plan; applinkLoop() refreshes when the current plan differs.
+static bool s_mdnsPlanValid = false;                    // s_mdnsPlan was applied successfully
+static AlMdnsPlan s_mdnsPlan = {false, AL_MDNS_DOWN};
+static uint32_t s_mdnsRetryAt = 0;                      // after a failed apply: next try (APPLINK_MDNS_RETRY_MS)
+
+static AlMdnsPlan currentMdnsPlan()
+{
+    return alMdnsPlan(bAPPLINK, s_pw[0] != 0, networkUp(), s_listen_fd >= 0);
+}
+
 void applinkLoop()
 {
     slotsInit();
     alLockoutTick(&s_lock, millis());   // A2: every pass, also while off or offline, so no entry outlives 2^32 ms
+    {   // advertise in every state with a network; only the plan is computed here, no AppLink memory
+        AlMdnsPlan cur = currentMdnsPlan();
+        if (alMdnsShouldRefresh(s_mdnsPlanValid, s_mdnsPlan, cur, millis(), s_mdnsRetryAt))
+            applinkMdnsRefresh();
+    }
     bool want = wanted();
     bool up = want && networkUp();
     if (!up)
@@ -507,6 +560,12 @@ void applinkCloseEx(uint16_t code, const char *reason, uint16_t back_s, const ch
     if (s_mem && s_sessionIdx >= 0 && s_fd[s_sessionIdx] >= 0)
     {
         bool authed = alConnAuthed(&s_mem->conn[s_sessionIdx]);
+        if (authed && bAPPLINKDEBUG && by && strcmp(by, "ble") == 0)   // the one place a BLE takeover is logged
+        {
+            char l[120];
+            alLogTakeover(l, sizeof(l), s_ip[s_sessionIdx], NULL);
+            Serial.printf("%s\n", l);
+        }
         alConnCloseEx(&s_mem->conn[s_sessionIdx], code, reason, back_s, by, by_ip);
         // ioClose is a plain close(): lwIP sends the queued bye and close frame from its own task. Callers
         // restart or deep-sleep right afterwards (rebootAuto, --deepsleep), which would kill them in the TX
@@ -521,22 +580,41 @@ void applinkClose(uint16_t code, const char *reason)
     applinkCloseEx(code, reason, 0, NULL, NULL);
 }
 
-// _meshcom._tcp on APPLINK_PORT while the server listens. Idempotent; the web server's MDNS.begin()/end()
-// drop every service, so web_functions.cpp calls this after both.
+// #1398: a failed mDNS apply is retried from applinkLoop() after APPLINK_MDNS_RETRY_MS.
+static void mdnsApplyFailed(const char *what)
+{
+    alLog(what);
+    s_mdnsPlanValid = false;
+    s_mdnsRetryAt = millis() + APPLINK_MDNS_RETRY_MS;
+}
+
+// _meshcom._tcp on APPLINK_PORT whenever the node has a network, TXT "al" = App Link state (#1398). Idempotent;
+// the web server's MDNS.begin()/end() drop every service, so web_functions.cpp calls this after both.
 void applinkMdnsRefresh()
 {
-    bool want = wanted() && networkUp() && s_listen_fd >= 0;
+    AlMdnsPlan plan = currentMdnsPlan();
+    char av[8];
+    snprintf(av, sizeof(av), "%s", alMdnsStateText(plan.al));
+    // Service already registered: only (re)write "al" in place, so browsers never see the service go away and
+    // come back (bench 2026-12-10: --passwd and --applink off caused Rmv/Add with an unchanged "al"). If the web
+    // server's MDNS.begin()/end() dropped the service, the update fails and the full path below re-registers it.
+    if (s_mdnsPlanValid && s_mdnsPlan.advertise && plan.advertise &&
+        mdns_service_txt_item_set("_meshcom", "_tcp", "al", av) == ESP_OK)
+    {
+        s_mdnsPlan = plan;
+        return;
+    }
     // Drop a registered service first (idempotent: never a duplicate). ESP_ERR_INVALID_STATE = mDNS is
     // not running (mdns_service_exists() would dereference a NULL server in that state).
     esp_err_t e = mdns_service_remove("_meshcom", "_tcp");
     bool up = e != ESP_ERR_INVALID_STATE;
-    if (want)
+    if (plan.advertise)
     {
         if (!up)
         {
             if (!MDNS.begin(meshcom_settings.node_call))
             {
-                alLog("mDNS start failed");
+                mdnsApplyFailed("mDNS start failed");
                 return;
             }
             s_mdnsOwned = true;
@@ -546,17 +624,22 @@ void applinkMdnsRefresh()
         snprintf(fw, sizeof(fw), "%s%s", SOURCE_VERSION, SOURCE_VERSION_SUB);
         alHwLabel(nbrHardwareName(BOARD_HARDWARE), BOARD_HARDWARE, hw, sizeof(hw));
         char svc[] = "meshcom", proto[] = "tcp";
-        char kc[] = "call", kf[] = "fw", kh[] = "hw";
+        char kc[] = "call", kf[] = "fw", kh[] = "hw", ka[] = "al";
         if (!MDNS.addService(svc, proto, APPLINK_PORT))
         {
-            alLog("mDNS addService failed");
+            mdnsApplyFailed("mDNS addService failed");
             return;
         }
         MDNS.addServiceTxt(svc, proto, kc, meshcom_settings.node_call);
         MDNS.addServiceTxt(svc, proto, kf, fw);
         MDNS.addServiceTxt(svc, proto, kh, hw);
+        MDNS.addServiceTxt(svc, proto, ka, av);
+        s_mdnsPlan = plan;
+        s_mdnsPlanValid = true;
         return;
     }
+    s_mdnsPlan = plan;
+    s_mdnsPlanValid = true;
     if (s_mdnsOwned)
     {
         if (!bweb_server_running)
@@ -590,7 +673,7 @@ size_t applinkStatus(char *out, size_t out_size)
     if (!bAPPLINK)
         n = snprintf(out, out_size, "AppLink off");
     else if (s_pw[0] == 0)
-        n = snprintf(out, out_size, "AppLink off (no password)");
+        n = snprintf(out, out_size, "AppLink on, stopped: no password");
     else if (!networkUp() || s_listen_fd < 0)
         n = snprintf(out, out_size, s_mem || !networkUp() ? "AppLink on, waiting for network" : "AppLink on, no memory");
     else if (applinkSessionUp())

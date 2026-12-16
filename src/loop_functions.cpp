@@ -61,6 +61,7 @@
 #include "udp_hold.h"   // udpHoldLoraHoldable(): own text of a gateway without IP
 #include "charset_filter.h"
 #include "pos_text_budget.h"
+#include "pos_temp_slots.h"   // TEMP-SWAP-01
 #include "msgid_counter.h"
 #include <counters_store.h>
 #include "setlog_lines.h"
@@ -115,6 +116,7 @@ bool gpsInitDone = false;
 #if defined(HAS_TFT) || defined(HAS_TFT_114)
 #include "tft_display_functions.h"
 #endif
+#include "display_sleep.h"
 
 // CHARS-01: UTF-8 text -> what the display font can draw (text_fold). Folding can grow
 // ("deg" for a 2-byte degree sign), the buffer has room; text_fold truncates cleanly.
@@ -136,8 +138,8 @@ static inline String foldForDisplay(const char *utf8, TextFoldTarget t)
 // TinyGPS
 // gps (TinyGPSPlus) wird in gps_functions.cpp unbedingt instanziiert und hier nur fuer
 // reine Distanz-/Kursberechnungen (distanceBetween/courseTo) genutzt - kein GPS-Modul noetig.
-// Daher auch fuer Wireless Paper (ohne ENABLE_GPS) sichtbar machen.
-#if defined(ENABLE_GPS) || defined(ENABLE_RAK_GPS) || defined(WP_DISP)
+// Daher auch fuer Boards ohne GPS-Modul (ENABLE_GPS_DISABLED, Wireless Paper) sichtbar machen.
+#if defined(ENABLE_GPS) || defined(ENABLE_RAK_GPS) || defined(WP_DISP) || defined(ENABLE_GPS_DISABLED)
 extern TinyGPSPlus gps;
 #endif
 
@@ -704,6 +706,10 @@ U8G2 *u8g2;
 #if defined(BOARD_HELTEC)
     U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2_1(U8G2_R0, 16, 15, 4);
     U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2_2(U8G2_R0, 16, 15, 4);
+#elif defined(BOARD_EORA_S3_400TB)
+    // OLED on Wire1; this board has no dedicated OLED reset pin.
+    U8G2_SSD1306_128X64_NONAME_F_2ND_HW_I2C u8g2_1(U8G2_R0, U8X8_PIN_NONE);
+    U8G2_SH1106_128X64_NONAME_F_2ND_HW_I2C u8g2_2(U8G2_R0, U8X8_PIN_NONE);
 #elif defined(BOARD_HELTEC_V3) || defined(BOARD_HELTEC_V4) || defined(BOARD_STICK_V3)
     // Hardware-I2C auf Wire1 (SDA_PIN/SCL_PIN werden vor begin() mit
     // Wire1.setPins() gesetzt, siehe esp32_functions.cpp) statt Software-
@@ -919,6 +925,7 @@ std::atomic<uint8_t> stat_ring_max{0};
 PhoneLinkState g_phoneLink = { PL_NONE, 0 };   // phone-link owner (BLE or AppLink); changed in the loop task only
 bool bAPPLINK = false;     // --applink on, restored at boot (applinkSettingOn, node_sset2)
 int isPhoneReady = 0;      // flag we receive from phone when itis ready to receive data
+bool bAPPLINKDEBUG = false;   // --applinkdebug on: AppLink login/session log, never in flash
 bool bAckInfo = false;     // --ackinfo on: volatile session flag, reset on BLE disconnect, never in flash
 
 // APP Time OK
@@ -1257,6 +1264,9 @@ bool bShowHead = false;;
 // see https://github.com/olikraus/u8g2/discussions/2088
 int esp32_isSSD1306(int address)
 {
+    #if defined(BOARD_EORA_S3_400TB)
+        return 1;
+    #endif
     #if defined(BOARD_FAKETEC_V4)
         return 1;
     #endif
@@ -1666,15 +1676,8 @@ void sendDisplay1306(bool bClear, bool bTransfer, int x, int y, char *text)
             
         #elif defined(BOARD_TRACKER) || defined(BOARD_HELTEC_T114) || defined(BOARD_T_CONNECT_PRO)
 
-        #if defined(BOARD_HELTEC_T114)
         if(!bDisplayIsOff)
-            digitalWrite(PIN_TFT_LEDA_CTL, LOW);   // TFT ON
-        #endif
-
-        #if defined(BOARD_T_CONNECT_PRO)
-        if(!bDisplayIsOff)
-            ledcAttachPin(SCREEN_BL, 1);
-        #endif
+            displayWake();   // message pages rely on this transfer to wake the display
 
         #if defined(HAS_TFT)
         tftBacklight();   // #1182: dark on "#C" while bDisplayIsOff, even with no lines drawn
@@ -1920,6 +1923,20 @@ void oledStat()
 extern bool nrf52LastRxQuality(int16_t *rssi, int8_t *snr);   // nrf52_main.cpp
 #endif
 
+// Applies bDisplayIsOff before a page is built. Returns false if the caller must not draw.
+static bool applyDisplayState()
+{
+    if(bDisplayIsOff)
+    {
+        displaySleep();
+        sendDisplay1306(true, true, 0, 0, (char*)"#C");   // blanks the display
+        return false;
+    }
+
+    displayWake();
+    return true;
+}
+
 void sendDisplayHead(bool bInit)
 {
     if(dispHeadBlocked(bSetDisplay, pageHold, bInit))
@@ -1937,38 +1954,11 @@ void sendDisplayHead(bool bInit)
         return;
     #endif
 
-    if(bDisplayIsOff)
+    if(!applyDisplayState())
     {
-        #if defined(BOARD_HELTEC_T114)
-        digitalWrite(PIN_TFT_LEDA_CTL, HIGH);   // TFT OFF
-        #endif
-
-        #if defined(BOARD_T_CONNECT_PRO)
-            ledcAttachPin(SCREEN_BL, 0);
-        #endif
-
-        sendDisplay1306(true, true, 0, 0, (char*)"#C");
         bSetDisplay=false;
         return;
     }
-    else
-    {
-        #if defined(BOARD_HELTEC_T114)
-        digitalWrite(PIN_TFT_LEDA_CTL, LOW);   // TFT ON
-        #endif
-
-        #if defined(BOARD_T_CONNECT_PRO)
-            ledcAttachPin(SCREEN_BL, 1);
-        #endif
-    }
-
-    #if defined(BOARD_HELTEC_T114)
-    digitalWrite(PIN_TFT_LEDA_CTL, LOW);   // TFT ON
-    #endif
-
-    #if defined(BOARD_T_CONNECT_PRO)
-        ledcAttachPin(SCREEN_BL, 1);
-    #endif
 
     iDisplayType=9;
 
@@ -2097,29 +2087,10 @@ void sendDisplayTrack()
         return;
     #endif
 
-    if(bDisplayIsOff)
+    if(!applyDisplayState())
     {
-        #if defined(BOARD_HELTEC_T114)
-        digitalWrite(PIN_TFT_LEDA_CTL, HIGH);   // TFT OFF
-        #endif
-
-        #if defined(BOARD_T_CONNECT_PRO)
-            ledcAttachPin(SCREEN_BL, 0);
-        #endif
-
-        sendDisplay1306(true, true, 0, 0, (char*)"#C");
         bSetDisplay=false;
         return;
-    }
-    else
-    {
-        #if defined(BOARD_HELTEC_T114)
-        digitalWrite(PIN_TFT_LEDA_CTL, LOW);   // TFT ON
-        #endif
-
-        #if defined(BOARD_T_CONNECT_PRO)
-            ledcAttachPin(SCREEN_BL, 1);
-        #endif
     }
 
     #if defined(BOARD_HELTEC_T114)
@@ -2229,29 +2200,10 @@ void sendDisplayWX()
         return;
     #endif
 
-    if(bDisplayIsOff)
+    if(!applyDisplayState())
     {
-        #if defined(BOARD_HELTEC_T114)
-        digitalWrite(PIN_TFT_LEDA_CTL, HIGH);   // TFT OFF
-        #endif
-
-        #if defined(BOARD_T_CONNECT_PRO)
-            ledcAttachPin(SCREEN_BL, 0);
-        #endif
-
-        sendDisplay1306(true, true, 0, 0, (char*)"#C");
         bSetDisplay=false;
         return;
-    }
-    else
-    {
-        #if defined(BOARD_HELTEC_T114)
-        digitalWrite(PIN_TFT_LEDA_CTL, LOW);   // TFT ON
-        #endif
-
-        #if defined(BOARD_T_CONNECT_PRO)
-           ledcAttachPin(SCREEN_BL, 1);
-        #endif
     }
 
     iDisplayType=9;
@@ -3081,6 +3033,9 @@ void sendDisplayText(struct aprsMessage &aprsmsg, int16_t rssi, int8_t snr)
         {
             DisplayOffWait = millis() + (meshcom_settings.node_pingtime * 1000);
             bDisplayIsOff=false;
+            #if defined(BOARD_HELTEC_T114)
+            displayWake();   // DisplayPong draws nothing on the T114: wake the panel here, before the dim phase lights it
+            #endif
         }
 
         return;
@@ -3779,29 +3734,10 @@ void sendDisplayPosition(struct aprsMessage &aprsmsg, int16_t rssi, int8_t snr)
         return;
     #endif
 
-    if(bDisplayIsOff)
+    if(!applyDisplayState())
     {
-        #if defined(BOARD_HELTEC_T114)
-        digitalWrite(PIN_TFT_LEDA_CTL, HIGH);   // TFT OFF
-        #endif
-
-        #if defined(BOARD_T_CONNECT_PRO)
-            ledcAttachPin(SCREEN_BL, 0);
-        #endif
-
-        sendDisplay1306(true, true, 0, 0, (char*)"#C");
         bSetDisplay=false;
         return;
-    }
-    else
-    {
-        #if defined(BOARD_HELTEC_T114)
-        digitalWrite(PIN_TFT_LEDA_CTL, LOW);   // TFT ON
-        #endif
-
-        #if defined(BOARD_T_CONNECT_PRO)
-            ledcAttachPin(SCREEN_BL, 1);
-        #endif
     }
 
 
@@ -4596,6 +4532,9 @@ PingResult sendPing(char msg_call[10])
     {
         DisplayOffWait = millis() + (meshcom_settings.node_pingtime * 1000);
         bDisplayIsOff=false;
+        #if defined(BOARD_HELTEC_T114)
+        displayWake();   // DisplayPong draws nothing on the T114: wake the panel here, before the dim phase lights it
+        #endif
     }
 
     meshcom_settings.node_pingduration = millis();
@@ -4614,6 +4553,9 @@ void PongFail(String msg_call)
     {
         DisplayOffWait = millis() + (meshcom_settings.node_pingtime * 1000);
         bDisplayIsOff=false;
+        #if defined(BOARD_HELTEC_T114)
+        displayWake();   // DisplayPong draws nothing on the T114: wake the panel here, before the dim phase lights it
+        #endif
     }
 }
 
@@ -5677,6 +5619,14 @@ String PositionToAPRS(bool bConvPos, bool bSsendTele, bool bFuss, double plat, c
 {
     double lat=abs(plat);
     double lon=abs(plon);
+
+    // TEMP-SWAP-01: temp -> /T=, temp2 -> /O=; node_temp_swap vertauscht beide Tags
+    {
+        float t_slot, o_slot;
+        posTempSlots(meshcom_settings.node_temp_swap != 0, temp, temp2, &t_slot, &o_slot);
+        temp = t_slot;
+        temp2 = o_slot;
+    }
 
 
     if(lat >= 0.0 && lat <= 2.0 && lon >= 0.0 && lon <= 2.0)
