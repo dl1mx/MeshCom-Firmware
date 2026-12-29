@@ -12,6 +12,9 @@
 #include "loop_functions_extern.h"
 #include "t114_wx_page.h"
 #include "t114_theme.h"
+#include "pos_temp_slots.h"   // TEMP-DISP-01: tempReadingText
+#include "fnv1a.h"
+#include "sensor_refresh.h"   // SENS-07
 
 #define PAL (t114Palette(bDisplayDark))
 
@@ -31,17 +34,19 @@ static bool envSensorOn()
     return bBMEON || bBMPON || bBMP3ON || bAHT20ON || bSHT21ON || bBME680ON || bMCU811ON || dht_found;
 }
 
-// Fills the rows for the values that exist, in a fixed priority, at most WX_ROWS_MAX. Returns their number.
+// Fills the rows of the switched-on sensors (temperature "--" without a reading), in a fixed priority, at most WX_ROWS_MAX. Returns their number.
 static int buildRows(char rows[WX_ROWS_MAX][WX_ROW_LEN])
 {
     int n = 0;
     const bool env = envSensorOn();
 
-    if(env && meshcom_settings.node_temp != 0.0f && n < WX_ROWS_MAX)
-        snprintf(rows[n++], WX_ROW_LEN, "TEMP : %.1f C", meshcom_settings.node_temp);
+    // TEMP-DISP-01: the row stays while the sensor is on; "--" after a failed read, 0.0 C is a reading (concept B.8)
+    char ct[12];
+    if(env && n < WX_ROWS_MAX)
+        snprintf(rows[n++], WX_ROW_LEN, "TEMP : %s C", tempReadingText(ct, sizeof(ct), node_temp_ok, meshcom_settings.node_temp));
 
-    if(one_found && meshcom_settings.node_temp2 != 0.0f && n < WX_ROWS_MAX)
-        snprintf(rows[n++], WX_ROW_LEN, "TOUT : %.1f C", meshcom_settings.node_temp2);
+    if(one_found && n < WX_ROWS_MAX)
+        snprintf(rows[n++], WX_ROW_LEN, "TOUT : %s C", tempReadingText(ct, sizeof(ct), node_temp2_ok, meshcom_settings.node_temp2));
 
     if(env && meshcom_settings.node_hum > 0.0f && n < WX_ROWS_MAX)
         snprintf(rows[n++], WX_ROW_LEN, "HUM  : %.1f %%", meshcom_settings.node_hum);
@@ -49,8 +54,13 @@ static int buildRows(char rows[WX_ROWS_MAX][WX_ROW_LEN])
     if(env && meshcom_settings.node_press > 0.0f && n < WX_ROWS_MAX)
         snprintf(rows[n++], WX_ROW_LEN, "QFE  : %.1f hPa", meshcom_settings.node_press);
 
-    if(env && meshcom_settings.node_press_asl > 0.0f && n < WX_ROWS_MAX)
-        snprintf(rows[n++], WX_ROW_LEN, "QNH  : %.1f hPa", meshcom_settings.node_press_asl);
+    if(env && n < WX_ROWS_MAX)
+    {
+        if(meshcom_settings.node_press_asl > 0.0f)
+            snprintf(rows[n++], WX_ROW_LEN, "QNH  : %.1f hPa", meshcom_settings.node_press_asl);
+        else
+            snprintf(rows[n++], WX_ROW_LEN, "QNH  : -- hPa"); // 0 = unknown (no altitude)
+    }
 
     if(bBME680ON && meshcom_settings.node_gas_res > 0.0f && n < WX_ROWS_MAX)
         snprintf(rows[n++], WX_ROW_LEN, "GAS  : %.1f kOhm", meshcom_settings.node_gas_res);
@@ -63,10 +73,9 @@ static int buildRows(char rows[WX_ROWS_MAX][WX_ROW_LEN])
 
 static uint32_t hashRows(char rows[WX_ROWS_MAX][WX_ROW_LEN], int n)
 {
-    uint32_t h = 2166136261u;   // FNV-1a
+    uint32_t h = FNV1A_INIT;
     for(int i = 0; i < n; i++)
-        for(const char *p = rows[i]; *p; p++)
-            h = (h ^ (uint8_t)*p) * 16777619u;
+        h = fnv1aStr(h, rows[i]);
     return h ^ (uint32_t)n;
 }
 
@@ -132,6 +141,7 @@ void t114WxPageRedraw()
 
 void t114WxPageOpen()
 {
+    sensorRefreshNow(millis());   // SENS-07: fresh values for the first draw (rate-limited)
     if(!t114WxAvailable())
         return;
 

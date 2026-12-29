@@ -57,6 +57,14 @@ bool altFilterUpdate(struct AltFilter *f, float meas, uint32_t dt_ms);
 /* init && P < ALT_KF_P_CONV */
 bool altFilterConverged(const struct AltFilter *f);
 
+/*
+ * May the barometer latch its QNH reference (node_alt) now? Held back only while
+ * a GPS fix is active, the node is not tracking, and the altitude filter is
+ * seeded but not yet converged. An unseeded filter must not block: it is fed
+ * only at sats > 5 && hdop < 6, so on a weak fix it never seeds.
+ */
+bool baroLatchAllowed(bool gpsActive, bool trackOn, bool filterSeeded, bool filterConverged);
+
 /* Calendar values the NMEA parser can plausibly have produced. */
 bool gpsDatePlausible(int year, int month, int day);
 /* Wall-clock values the NMEA parser can plausibly have produced (s <= 60: leap second). */
@@ -64,9 +72,14 @@ bool gpsTimePlausible(int hour, int minute, int second);
 
 /*
  * Plausibility of a decoded fix. Rejects null island (lat or lon exactly 0.0),
- * angles out of range, altitudes outside GPS_ALT_MIN_M..GPS_ALT_MAX_M, and
- * calendar values the parser cannot have produced.
+ * angles out of range, altitudes outside GPS_ALT_MIN_M..GPS_ALT_MAX_M, and a
+ * month or day that does not exist (a spliced sentence). The year is no reason:
+ * a receiver with a week rollover has a good position and a date 1024 weeks in
+ * the past (#1451). Whether date and time may set the clock: gpsClockUsable().
  */
-bool gpsSamplePlausible(double lat, double lon, double alt, int year, int month, int day);
+bool gpsSamplePlausible(double lat, double lon, double alt, int month, int day);
+
+/* May this date and time set the clock? valid = the parser has both, build_year = lower bound (0: 2024). */
+bool gpsClockUsable(int build_year, bool valid, int year, int month, int day, int hour, int minute, int second);
 
 #endif /* _GPS_FILTER_H_ */

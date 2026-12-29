@@ -3,7 +3,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <math.h>
 #include <ArduinoJson.h>
+#include "ble_json_frame.h"   // jsonDocFits (LIVE-FU-03)
 
 // Size of the c_json buffer in sendExtern() for the "pos"/"msg" datagram.
 // The bound that matters is what the AIR can deliver, not what a peer may
@@ -21,6 +23,12 @@
 // Re-Entrance-Begruendung bei sendExtern()), der Puffer kostet also keinen
 // Stack.
 #define EXTERN_MSG_JSON_BUF 700
+
+// EXTUDP-ROUND-01: latitude / longitude of the "pos" datagram, rounded to 4 decimals (about 11 m), half away from zero.
+static inline double externPosRound(double deg)
+{
+    return round(deg * 10000.0) / 10000.0;
+}
 
 // Campaign docs/archive/campaign-extudp-hwid.md: the EXTUDP "msg" (text) datagram,
 // built here rather than inline in sendExtern() (extudp_functions.cpp) so the
@@ -98,6 +106,13 @@ static inline size_t externMsgJson(char *out, size_t out_len,
     cJson["hw_id"] = hw_id;
     cJson["lora_mod"] = mod_byte & 0x0F;
     cJson["max_hop"] = max_hop;
+
+    static bool warned = false;
+    if(!jsonDocFits(cJson, out_len, "extern_msg", warned))
+    {
+        out[0] = 0;
+        return 0;
+    }
 
     return serializeJson(cJson, out, out_len);
 }

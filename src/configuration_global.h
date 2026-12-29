@@ -259,6 +259,11 @@ static inline bool flashLayoutCompatible(int stored)
 #define MC_HAS_U8G2 0
 #endif
 
+// Send-state page after an own text (tx_status_page.h): the u8g2 OLED boards. A variant may set it to 0.
+#ifndef HAS_TX_STATUS_PAGE
+#define HAS_TX_STATUS_PAGE MC_HAS_U8G2
+#endif
+
 // RF-EU-RETIRE-01 (2026-12-02): 8 symbols everywhere, like EU8. The 32-symbol
 // preamble of the retired EU profile does not come back; this also covers MAN
 // and the default row of countryProfile().
@@ -397,7 +402,7 @@ static inline bool flashLayoutCompatible(int stored)
 
 #if defined(BOARD_HELTEC_T114) || defined(BOARD_T_ECHO)
 #undef UDP_HOLD_BYTES
-#define UDP_HOLD_BYTES 0                   // no network interface: never a gateway, no RAM for the outage hold
+#define UDP_HOLD_BYTES 0                   // no network interface; the gateway over the phone runs without an outage hold
 #endif
 #ifndef UDP_HOLD_BYTES
 #define UDP_HOLD_BYTES 0                   // 0 = outage hold compiled out (no RAM)
@@ -508,7 +513,7 @@ static inline bool flashLayoutCompatible(int stored)
 // BP-03 (DJ8MEH-RCA 2026-08-31, Teil 2): max age (ms) a BACKGROUND (HEY,
 // prio 5) ring entry may sit unsent before txRingAgeBackground()
 // (txring_functions.cpp) drops it. Tradeoff accepted: a node's OWN HEY
-// beacon ages out the same way, and at trickle intervals up to 900 s the
+// beacon ages out the same way, and at trickle intervals up to 1800 s the
 // next copy may follow minutes later -- but a neighbourhood report that
 // cannot be transmitted for 3 minutes is worthless on air, and the
 // DJ8MEH blocker that motivated this sat unsent for 10 minutes.
@@ -548,7 +553,7 @@ static inline bool flashLayoutCompatible(int stored)
 
 // Trickle-HEY (RFC 6206 adaptiert)
 #define TRICKLE_IMIN_S        30      // Schnellstes HEY-Intervall (30s nach Topologieaenderung)
-#define TRICKLE_IMAX_S        (15*60) // Langsamstes HEY-Intervall (15min, wie bisher)
+#define TRICKLE_IMAX_S        (30*60) // Langsamstes HEY-Intervall (30min, halbe Netzlast; vorher 15min)
 #define TRICKLE_K             2       // Redundanzschwelle: eigenen HEY unterdruecken wenn >=k konsistente gehoert
 
 // MeshCom-5-Topologie (docs/meshcom5-topologie/, docs/meshcom5-campaign.md): alle
@@ -617,12 +622,22 @@ static inline bool flashLayoutCompatible(int stored)
 #endif
 
 // HN-Nachbarschaftsmeldung (HEY-Rahmen an "HN", max_hop 0, fest auf auto): fester
-// Takt im langsamsten Trickle-Intervall, NICHT dem Trickle unterworfen (kein
-// Schnellstart nach Topologieaenderung, keine Unterdrueckung) -- die Liste ist
-// je Knoten einmalig, nie redundant.
-#define NBR_REPORT_INTERVAL_S TRICKLE_IMAX_S   // 15 min
+// Takt, NICHT dem Trickle unterworfen (kein Schnellstart nach Topologieaenderung,
+// keine Unterdrueckung) -- die Liste ist je Knoten einmalig, nie redundant.
+// Seit 2026-12-17 vom HEY-Intervall ENTKOPPELT: HN bleibt bei 15 min, auch wenn
+// TRICKLE_IMAX_S auf 30 min steht. HN muss kuerzer als HEY bleiben; ein vollstaendiger
+// Bericht gilt NBR_REPORT_VALID_MIN = 45 min = 3 Intervalle (auch auf aelterer
+// Firmware; MeshCom 5: docs/architecture/12-mc5-protokoll.md 4.10).
+#define NBR_REPORT_INTERVAL_S (15*60)          // 15 min
 #define NBR_REPORT_FIRST_S    (5*60)           // erste Meldung 5 min nach dem Start
-#define NBR_REPORT_JITTER_S   30               // 0..30 s Zufallsversatz je Meldung
+// HN-RELAY-01 (Betreiberentscheid 2026-12-17): jeder Knoten sendet HN, auch Mesh-Relay und
+// Gateway. 0 = alte BL-01-Regel (nur ohne Mesh-Relay und ohne Gateway), Rollback-Schalter.
+#ifndef NBR_REPORT_FROM_RELAYS
+#define NBR_REPORT_FROM_RELAYS 1
+#endif
+// Mehr meldende Knoten (Relays, Gateways) -> breiterer Versatz: 0..120 s je Meldung, auch
+// auf die erste Meldung (sonst senden nach Stromausfall/OTA-Welle alle bei genau 5 min).
+#define NBR_REPORT_JITTER_S   120
 
 // Nachbarschaftsmatrix Stufe 2: Relay-Entscheidung je Frame (docs/nbr-wichtigkeit-konzept.md,
 // Abschnitt 5). Fall A = mindestens ein direkter Nachbar bekommt den Frame nur von mir:

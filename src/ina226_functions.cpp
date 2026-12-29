@@ -10,6 +10,7 @@
 
 #include "INA226.h"
 #include "ina226_cal.h"
+#include <mesh_log.h>
 
 
 unsigned long INA226TimeWait = 0;
@@ -20,6 +21,7 @@ float vBUS=0.0;
 float vSHUNT=0.0;
 float vCURRENT=0.0;
 float vPOWER=0.0;
+static bool ina226_read_ok = false;   // last loopINA226() read without a bus error
 
 bool setupINA226()
 {
@@ -28,7 +30,7 @@ bool setupINA226()
     if (!INA0.begin() )
     {
         bINA226ON = false;
-        Serial.println("[INIT]...INA226 not found");
+        mlog('W', "wx.fail chip=ina226 why=not_found");
         meshcom_settings.node_vbus=0;
         meshcom_settings.node_vshunt=0;
         meshcom_settings.node_vcurrent=0;
@@ -44,11 +46,11 @@ bool setupINA226()
         shunt = 0.002f; // Rshunt 0.002 Ω --> iMax 20A
     float imax = ina226cal::effectiveImax(meshcom_settings.node_imax, shunt);
     if(imax != meshcom_settings.node_imax)
-        Serial.printf("[INIT]...INA226 imax %.3f A does not fit R(shunt) %.3f Ω, using %.2f A\n", meshcom_settings.node_imax, shunt, imax);
+        mlog('W', "wx.fail chip=ina226 why=bad_imax imax=%.3f shunt=%.3f max_a=%.2f", meshcom_settings.node_imax, shunt, imax);
 
     int calErr = INA0.setMaxCurrentShunt(imax, shunt);
     if(calErr != INA226_ERR_NONE)
-        Serial.printf("[INIT]...INA226 calibration rejected (0x%04X), current reading invalid\n", calErr);
+        mlog('W', "wx.fail chip=ina226 why=calibration cal_err=%04X", calErr);
 
     if(meshcom_settings.node_isamp > 0 && meshcom_settings.node_isamp <= 7)
         INA0.setAverage(meshcom_settings.node_isamp);
@@ -58,13 +60,28 @@ bool setupINA226()
     INA0.setShuntVoltageConversionTime(7);
     INA0.setBusVoltageConversionTime(7);
 
-    Serial.printf("[INIT]...INA226 set R(shunt):%.3f Ω - maxCurrent:%.3f - maxSamples:%i\n", shunt, imax, meshcom_settings.node_isamp);
+    mlog('I', "wx.sensor chip=ina226 shunt=%.3f max_a=%.3f samples=%i", shunt, imax, meshcom_settings.node_isamp);
 
     bINA226ON = true;
 
     ina226_found = true;
 
     return true;
+}
+
+
+// INA226-01: the setup call of the boot. A chip that answers is used without "--ina226 on" (auto detection), except when
+// the user switched it off.
+void bootINA226()
+{
+    if(meshcom_settings.node_ina226off)
+    {
+        bINA226ON = false;
+        ina226_found = false;
+        return;
+    }
+
+    setupINA226();
 }
 
 
@@ -90,12 +107,25 @@ bool loopINA226()
     }
     */
 
+    // APP-SENS-01: the library returns 0 when the bus access fails; its error code (cleared by every read) tells that
+    // zero from a real 0. The stored values stay as they were (the zeros), only ina226ReadOk() reports the fault.
+    int err = 0;
     vBUS = INA0.getBusVoltage();
+    err |= INA0.getLastError();
     vSHUNT = INA0.getShuntVoltage_mV();
+    err |= INA0.getLastError();
     vCURRENT = INA0.getCurrent_mA();
+    err |= INA0.getLastError();
     vPOWER = INA0.getPower_mW();
+    err |= INA0.getLastError();
+    ina226_read_ok = (err == 0);
 
     return true;
+}
+
+bool ina226ReadOk()
+{
+    return ina226_read_ok;
 }
 
 float getvBUS()

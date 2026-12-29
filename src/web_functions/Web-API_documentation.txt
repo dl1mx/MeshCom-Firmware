@@ -87,6 +87,7 @@ To set a parameter to the node, use:
 	/setparam/?mesh=on|off				Enables mesh / forwarding of received LoRa messages via radio
 	/setparam/?blockcall=LIST|none	Blocked calls (same as --blockcall): comma list of up to 16 calls, CALL blocks all SSIDs, empty or none clears; invalid list = returncode 1, list unchanged; read-back (getparam) is the stored list
 	/setparam/?gateway=on|off			Enables the gateway function
+	/setparam/?gwphone=on|off			Gateway over the phone, needs a Bluetooth code; --gwphone
 	/setparam/?rm=on|off				Enables the authenticated RM1 remote management by DM (same as --remotemgmt; stays inactive while no --passwd is set; read-back is the stored switch)
 	/setparam/?rmstrict=on|off			RM brute-force protection (same as --rmstrictsecurity; default off): per-sender lockout, receiver rate limits and the sender budget only with on; read-back is the stored switch)
 	/setparam/?aumode=off|prod|dev		(ESP32 only) Firmware auto update, one setting (off = --autoupdate off; prod|dev = --updchan prod|dev then --autoupdate auto, automatic install at 03:00-05:00 local; read-back is off|notify|prod|dev: "notify" while the console set notify mode, prod/dev only in automatic mode; any other value fails)
@@ -105,6 +106,16 @@ To set a parameter to the node, use:
 	/setparam/?symcd=C					Sets the desired APRS Group ID
 	/setparam/?angpio=XX				Sets the GPIO to be used for analog input
 	/setparam/?checkanalog=on|off		Enables the analog measurement at the configured GPIO
+	/setparam/?afactor=X | aslope=X | aoffset=X	Analog factor / slope / offset in mV (boards with an analog pin; Pins page); --analog factor|slope|offset
+	/setparam/?aatten=0..3			Analog ADC attenuation (ESP32 boards with an analog pin); --analog atten
+	/setparam/?aalpha=X				Analog filter alpha; the value also carries the intervals: sampling ms = alpha % 100, output s = alpha / 100 (no separate command exists); --analog alpha
+	/setparam/?afilter=on|off			Analog filter; --analog filter
+	/setparam/?aprswx=on|off			(ESP32) APRS-IS weather over Wi-Fi; "on" is refused without a WX call (read back off: FAIL); --aprswx
+	/setparam/?aprswxint=5..1440		(ESP32) minutes between APRS-IS weather reports; --aprswxint
+	/setparam/?aprswxcall=CALL-SSID		(ESP32) WX call, must differ from the node call, stored upper case; - or empty clears; --aprswxcall
+	/setparam/?aprsisserver=HOST		(ESP32) APRS-IS server, 1..39 characters, no spaces; --aprsis server
+	/setparam/?aprsisport=1..65535		(ESP32) APRS-IS port; --aprsis port
+	/setparam/?aprsispass=N			(ESP32) APRS-IS passcode, write-only: the answer (and /getparam/) is only "set" or "not set"; --aprsis pass
 	/setparam/?bmp=on|off				Enables BMP280 sensor support
 	/setparam/?bme=on|off				Enables BME280 sensor support
 	/setparam/?680=on|off				Enables BME680 sensor support
@@ -118,7 +129,7 @@ To set a parameter to the node, use:
 	/setparam/?setownip=XXX.XXX.XXX.XXX sets an IP adress
 	/setparam/?setownms=XXX.XXX.XXX.XXX sets a subnet mask
 	/setparam/?setowngw=XXX.XXX.XXX.XXX sets a gateway
-	/setparam/?extudpip=XXX.XXX.XXX.XXX sets an external UDP adress
+	/setparam/?extudpip=XXX.XXX.XXX.XXX sets the external UDP target: an IP address, on ESP32 boards also a DNS name; at most 39 characters, "none" clears it
 	/setparam/?extudp=on|off 			Enables the usage of an ext. UDP adres
 	/setparam/?applink=on|off 			Enables the AppLink WebSocket phone link (port 8002; ESP32 and RAK4631+RAK13800; on the RAK AppLink and ext. UDP exclude each other, "on" is refused while extudp is on; read-only on boards without AppLink)
 	/setparam/?kiss=on|off 				Enables the KISS/TCP interface (ESP32, port 8001)
@@ -128,6 +139,9 @@ To set a parameter to the node, use:
 	/setparam/?beepalarm=on|off			Beeper alarm: repeat the DM pattern until a click or the time-out; --beep alarm
 	/setparam/?beeptime=10..3600			Beeper alarm time-out in seconds; --beep time
 	/setparam/?beepemgrp=<n>			Beeper emergency group, 0 = none; --beep emgrp
+	/setparam/?beepdm=on|off				Beeper for DMs, off also silences the DM alarm; --beep dm
+	/setparam/?beepgroup=on|off			Beeper for group messages, the emergency alarm is not affected; --beep group
+	/setparam/?beepmeldm=0..3			Melody of a DM while the beeper alarm is off, 0 = built-in tone; also beepmelgroup, beepmelalarm; --beep melody
 	/setparam/?beeppin=<gpio>|0			Beeper GPIO, 0 = none (ESP32 only; the pin policy may refuse, read back shows it); --beep pin
 	/setparam/?beepled=<gpio>|0			Beeper LED GPIO, 0 = none (ESP32 only); --beep led
 	/setparam/?beeppol=low|high			Beeper polarity (ESP32 only); on is accepted as low; --beep pol
@@ -201,6 +215,7 @@ Functions available so far:
 
 	/callfunction/?sendpos				The node will send its position or path 
 	/callfunction/?reboot				The node will reboot 
+	/callfunction/?sendaprswx			(ESP32) Send one APRS-IS weather report now (same as --sendaprswx; the console says why when it refuses)
 	/callfunction/?otaupdate			The node will binto the OTA updater
 	/callfunction/?updcheck			(ESP32 only) Check for a newer release now (same as --update check; 200 if the job started, 422 if busy or WiFi is down; read the result on the info page)
 	/callfunction/?updinstall		(ESP32 only) Download and stage the newest release (same as --update install; 200 if the job started or the image is already staged, 422 otherwise)

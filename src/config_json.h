@@ -38,8 +38,9 @@
  *   "node_lpwd"  is node_pwd
  *
  * SECRETS TRAVEL IN THE FILE (operator decision, 2026-08-30): "node_lpwd" is
- * the WLAN password in clear, "node_webpwd" the web GUI password, "bt_code"
- * the BLE pairing code. That is what makes a restore complete. The download
+ * the WLAN password in clear, "node_webpwd" the web GUI password, "node_passwd"
+ * the console / remote management password, "node_pwd" the MeshCom server
+ * password, "bt_code" the BLE pairing code. That is what makes a restore complete. The download
  * page says so; treat the file like a password store.
  *
  * ---------------------------------------------------------------------------
@@ -130,8 +131,10 @@
  *       stored layout is incompatible and wipe the flash.
  *   node_cflash                                     one-shot "wipe at next boot"
  *       trigger, not a setting -- importing a 1 would erase the restore.
- *   the T-Deck-only block (node_map ... node_wifion) per-device display,
+ *   the T-Deck-only block (node_map ... node_blfnight) per-device display,
  *       keyboard and audio preferences, not portable configuration.
+ *   node_wifion                                     WiFi radio switch (--wifi);
+ *       importing an "off" would cut the node off from its web page.
  *   node_date_* / node_age / node_device_eui / valid_mark_*  clock and flash
  *       markers, no NVS key on the ESP32.
  *   everything below the "nicht im Flash" line of the settings struct.
@@ -242,7 +245,7 @@ struct CfgField
  * its setter in src/command_functions.cpp; test_settings_members'
  * test_setter_legal_values_survive_roundtrip pins the known extremes.
  * node_postime (--postime, seconds, no setter ceiling), node_alt (--setalt
- * 0..40000), node_gpsdebug (levels 0..3) and node_ptime (setter fallback
+ * -1000..40000, -1 = not set), node_gpsdebug (levels 0..3) and node_ptime (setter fallback
  * TELEMETRY_INTERVAL = 30*60) were narrower and are the cases it caught.
  *
  * Production lock (docs/production-locked-settings.md): node_ptime, node_pingtime and
@@ -362,6 +365,7 @@ struct CfgField
     X("node_ethmtu",   CFG_INT,  node_ethmtu,           1280.0, 1500.0,     CFG_NOESC)        \
     X("node_tz",       CFG_STR,  node_tz,               CFG_NORANGE,        CFG_NOESC)        \
     X("node_stor",     CFG_INT,  node_stor,             0.0, 1.0,           CFG_NOESC)        \
+    X("node_gwphone",  CFG_BOOL, node_gwphone,          CFG_NORANGE,        CFG_NOESC)        \
     X("node_rm",       CFG_INT,  node_rm,               0.0, 1.0,           CFG_NOESC)        \
     X("node_rmstrict", CFG_INT,  node_rmstrict,         0.0, 1.0,           CFG_NOESC)        \
     X("node_autoupd",  CFG_INT,  node_autoupd,          0.0, 2.0,           CFG_NOESC)        \
@@ -371,7 +375,17 @@ struct CfgField
     X("node_autime",   CFG_INT,  node_autime,           0.0, 1439.0,        CFG_NOESC)        \
     /* EXTUDP-STATUS-01 / RELAY-ORDER-01: both default true, an older file without the keys keeps the node's value. */ \
     X("node_inatx",    CFG_BOOL, node_inatx,            CFG_NORANGE,        CFG_NOESC)        \
+    /* INA226-01: --ina226 off; an older file without the key keeps the node's value (default 0 = auto detection). */ \
+    X("node_ina226off", CFG_INT, node_ina226off,        0.0, 1.0,           CFG_NOESC)        \
+    /* POS-PARM-01: --posparmkeep; an older file without the key keeps the node's value (default off). */ \
+    X("node_posparmk", CFG_BOOL, node_posparmk,         CFG_NORANGE,        CFG_NOESC)        \
+    /* POS-CFG-01 wave 3: --uvtag; an older file without the key keeps the node's value (default off). */ \
+    X("node_uvtag",    CFG_BOOL, node_uvtag,            CFG_NORANGE,        CFG_NOESC)        \
+    /* POSFRAME-BUILDER: selected position-frame values (letters in send order); an older file without the key keeps the node's value. */ \
+    X("node_posvals",  CFG_STR,  node_posvals,          CFG_NORANGE,        CFG_NOESC)        \
     X("node_relaynoise", CFG_BOOL, node_relaynoise,     CFG_NORANGE,        CFG_NOESC)        \
+    /* WEB-UI-02 D2: position precision step 0..4 (POSPRE_*); an older file without the key keeps the node's value. */ \
+    X("node_pospre",   CFG_INT,  node_pospre,           0.0, 4.0,           CFG_NOESC)        \
     CFG_FIELD_LIST_PLATFORM(X)
 
 /* Platform-only persisted fields.
@@ -390,7 +404,9 @@ struct CfgField
         X("node_spend",   CFG_FLT, node_specend,           400.0, 960.0,    CFG_NOESC)        \
         X("node_spstep",  CFG_FLT, node_specstep,          0.01, 2.0,       CFG_NOESC)        \
         X("node_spsamp",  CFG_INT, node_specsamples,       500.0, 2048.0,   CFG_NOESC)        \
-        X("node_bfakt",   CFG_FLT, node_analog_batt_faktor, CFG_NORANGE,    CFG_NOESC)
+        X("node_bfakt",   CFG_FLT, node_analog_batt_faktor, CFG_NORANGE,    CFG_NOESC)        \
+        /* WEBUI-EXT-APRSWX B.5: APRS-IS weather field list; an unusable imported value falls back to the default at use */ \
+        X("node_aprswxfld", CFG_STR, node_aprswxfld,       CFG_NORANGE,    CFG_NOESC)
 #else
     #define CFG_FIELD_LIST_PLATFORM(X)
 #endif

@@ -1,4 +1,18 @@
 #include <Arduino.h>
+#include <mesh_log.h>
+#if defined(MC_SAFEBOOT)
+// Safeboot links no mesh_log.cpp (its atomic flag does not link there): the same words as plain lines
+static void safebootLog(char, const char *fmt, ...)
+{
+    char line[200];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    Serial.println(line);
+}
+#define mlog safebootLog
+#endif
 
 #include "esp32_flash.h"
 #if !defined(MC_SAFEBOOT)
@@ -20,14 +34,20 @@
 #endif
 
 #include <settings_schema.h>
+#include <alt_qnh.h>   // altMigrateLegacyZero(), ALT_UNSET (ALT-QNH wave 6)
 #include <settings_store.h>
 #include <counters_store.h>
 #include <rm_nodes_store.h>
 #include <nvs_diag.h>
+#if !defined(MC_SAFEBOOT)
+#include <blocked_calls.h>
+#endif
 
 #include <cstring>
+#include <new>
 
 void save_settings(void);
+void save_node_alt(void);
 
 #include <Preferences.h>
 
@@ -209,7 +229,7 @@ bool isLoadSpecialCased(const char *key)
 #if !defined(MC_SAFEBOOT)
 static void sanitize_log(const char *field, const char *oldv, const char *newv)
 {
-    Serial.printf("[FLASH]...sanitized %s: %s -> %s\n", field, oldv, newv);
+    mlog('W', "flash.fix why=string field=%s old=%s new=%s", field, oldv, newv);
 }
 
 // Returns true when this call actually changed something in
@@ -265,10 +285,17 @@ bool sanitize_loaded_settings(void)
     // range repair for postime/ptime/ping*, node_autoupd 2 (auto) -> 1, mailbox announcement off.
     // Idempotent; INSTRUMENT builds keep the tuning values. Runs before the runtime flags are derived.
     {
-        const int locked = prodLockNormalise(meshcom_settings, INSTRUMENT_ENABLED != 0, true);
+        ProdLockClamps clamps;
+        const int locked = prodLockNormalise(meshcom_settings, INSTRUMENT_ENABLED != 0, true, &clamps);
+        prodLockLogClamps(clamps, [](const char *k, double o, double n) {
+            char was[24], is[24];   // mlog() has no %g
+            snprintf(was, sizeof(was), "%g", o);
+            snprintf(is, sizeof(is), "%g", n);
+            mlog('W', "flash.fix why=clamp field=%s old=%s new=%s", k, was, is);
+        });
         if(locked > 0)
         {
-            Serial.printf("[FLASH]...%d locked/range setting(s) normalised\n", locked);
+            mlog('W', "flash.fix why=locked n=%d", locked);
             fixed += locked;
         }
     }
@@ -341,7 +368,7 @@ bool sanitize_loaded_settings(void)
             if(now != was)
             {
                 *r.field = now;
-                Serial.printf("[FLASH]...%s gpio %i forbidden on this board, reset to default\n", r.name, was);
+                mlog('W', "flash.fix field=gpio name=%s gpio=%d", r.name, was);
                 fixed++;
             }
         }
@@ -349,14 +376,14 @@ bool sanitize_loaded_settings(void)
     #endif
 
     if(fixed > 0)
-        Serial.printf("[FLASH]...%d setting(s) out of range, reset to default\n", fixed);
+        mlog('W', "flash.fix why=range n=%d", fixed);
 
     // D1: "off" no longer exists; a stored 0 becomes notify (idempotent, no marker needed). A stored 2
     // (auto) was already mapped to 1 by prodLockNormalise() above: auto is never settable or importable.
     if(meshcom_settings.node_autoupd == 0)
     {
         meshcom_settings.node_autoupd = 1;
-        Serial.printf("[AU];migrate;off;notify\n");
+        mlog('I', "flash.fix field=autoupd old=0 new=1");
         return true;
     }
 
@@ -379,7 +406,7 @@ static Preferences counters_preferences;
 void countersLoad(void)
 {
     if (!counters_preferences.begin("Counters", false))
-        Serial.printf("[SETST];counters;namespace_open;failed\n");
+        mlog('E', "flash.fail what=counters why=open");
     if (counters_preferences.isKey("node_msgid"))
     {
         meshcom_settings.node_msgid = counters_preferences.getInt("node_msgid", meshcom_settings.node_msgid);
@@ -411,7 +438,7 @@ void countersLoad(void)
     // msgid_counter.h: the advanced block MUST reach flash before the first frame goes out. NVS can
     // be full or the namespace can fail to open; neither is silent any more (advisor finding 6).
     if (counters_preferences.putInt("node_msgid", meshcom_settings.node_msgid) == 0)
-        Serial.printf("[SETST];counters;load_writeback;failed\n");
+        mlog('E', "flash.fail what=counters why=write");
     counters_preferences.end();
 }
 
@@ -505,13 +532,13 @@ struct RmNodesNvs
         Preferences p;
         if (!p.begin("RmNodes", false))
         {
-            Serial.printf("[RMNODES];write;begin_failed\n");
+            mlog('E', "flash.fail what=rmnodes why=open");
             return false;
         }
         size_t wrote = p.putBytes("nodes", buf, len);
         p.end();
         if (wrote != len)
-            Serial.printf("[RMNODES];write;short;requested;%u;written;%u\n", (unsigned)len, (unsigned)wrote);
+            mlog('E', "flash.fail what=rmnodes why=short wanted=%u written=%u", (unsigned)len, (unsigned)wrote);
         return wrote == len;
     }
 };
@@ -567,7 +594,6 @@ void rmNodesWipe(void)
 
 void init_flash(void)
 {
-    Serial.println("[INIT]...init_flash");
 
     preferences.begin("Credentials", false);
     g_flash_load_in_progress = true;
@@ -661,6 +687,23 @@ void init_flash(void)
         loadFieldFromPreferences(d, &meshcom_settings);
     }
 
+    // ALT-QNH wave 6: a stored 0 meant "unset" before this firmware; it becomes ALT_UNSET exactly once. The marker
+    // is the NVS key "alt_mig" (Credentials namespace, outside settings_schema, so no schema row and no layout
+    // change). Only READ here; the writes happen after this handle is closed: node_alt through the conditional
+    // save_settings() below, the marker last (a crash in between just repeats the migration for a value that is
+    // already -1). A missing marker also covers a factory-fresh NVS (struct default 0 -> -1). Runs before
+    // anything reads node_alt.
+    #if !defined(MC_SAFEBOOT)
+    const bool alt_mig_pending = !preferences.getBool("alt_mig", false);
+    bool alt_changed = false;
+    if (alt_mig_pending)
+    {
+        const int migrated = altMigrateLegacyZero(meshcom_settings.node_alt, false);
+        alt_changed = (migrated != meshcom_settings.node_alt);
+        meshcom_settings.node_alt = migrated;
+    }
+    #endif
+
     // TM-32 (upstream #661/#57): Radio-Parameter auf Plausibilitaet pruefen,
     // bevor sie in radio.setOutputPower() & Co. landen. Sentinels bleiben.
     // Called at exactly this point (radio params and max_hop_text already
@@ -714,8 +757,15 @@ void init_flash(void)
     // that function's comment for why it is safe to call only after this
     // preferences.end() and does not need save_settings() at all.
     #if !defined(MC_SAFEBOOT)
-    if (settings_corrected)
+    if (settings_corrected || alt_changed)
         save_settings();
+
+    if (alt_mig_pending)
+    {
+        preferences.begin("Credentials", false);
+        preferences.putBool("alt_mig", true);
+        preferences.end();
+    }
 
     countersLoad();
     #endif
@@ -728,19 +778,56 @@ void clear_flash(void)
     // to replay message ids into every neighbour's dedup ring.
     preferences.begin("Credentials", false);
 
-    printfdeb("[INIT]...FLASH #entries %i bevor clear\n", (int)preferences.freeEntries());
 
     preferences.freeEntries();
 
     preferences.clear();
 
-    printfdeb("[INIT]...FLASH #entries %i after clear\n", preferences.freeEntries());
+    mlog('W', "flash.clear n=%u", (unsigned)preferences.freeEntries());
     preferences.end();
 
     // RM GUI: the saved known nodes are credentials (derived RM keys), not counters, so a factory
     // reset and a FLASH_STRUCT_VERSION bump (esp32_main.cpp) forget them together with node_passwd.
     rmNodesWipe();
 }
+
+#if !defined(MC_SAFEBOOT)
+static void clearNamespace(const char *name)
+{
+    Preferences p;
+    if (!p.begin(name, false))
+        return;
+    p.clear();
+    p.end();
+}
+
+// The boot-time settings clear. operatorClean (--cleanflash) is the factory state: the separate stores
+// go first and the settings, which hold the request flag, last: a power cut before that repeats the wipe.
+// The "Counters" store stays in every case. Without the flag (settings layout change, first boot) only
+// the settings are cleared and the RAM values survive.
+void flashClearOnBoot(bool operatorClean)
+{
+    if (operatorClean)
+    {
+        clearNamespace("nimble_bond"); // BLE bonds; runs before NimBLE reads them
+        clearNamespace("tdmap");       // T-Deck stored map view
+        clearNamespace("nvs.net80211"); // WiFi credentials the IDF kept for older firmware
+        blockListClear();
+        rmNodesWipe();
+    }
+    clear_flash();
+    if (operatorClean)
+    {
+        // in place: no second settings struct on the setup stack
+        new (&meshcom_settings) s_meshcom_settings();
+        init_flash();
+    }
+    // TZ-01 (D2): only a fresh or cleared ESP32 node gets the CET/CEST rule. Not in init_flash(): its
+    // defaults run on every boot, so an updated node without the NVS key "node_tz" would get it too.
+    // After init_flash(); the caller's save_settings() writes it.
+    snprintf(meshcom_settings.node_tz, sizeof(meshcom_settings.node_tz), "%s", "CET-1CEST,M3.5.0,M10.5.0/3");
+}
+#endif
 
 void save_settings(void)
 {
@@ -749,14 +836,14 @@ void save_settings(void)
         // D1-04 W3 Task 2 guard: refuse rather than corrupt. See the
         // g_flash_load_in_progress comment above init_flash() for what this
         // is standing in for.
-        Serial.printf("[FLASH]...save_settings() REFUSED: init_flash() load still in progress -- NVS not touched\n");
+        mlog('E', "flash.fail what=settings why=busy");
         return;
     }
 
     if (!preferences.begin("Credentials", false))
     {
         // LIVE-04 (D3): always-on, one line per failed save; callers ignore the void
-        Serial.printf("[SETST];save;fail;nvs_open\n");
+        mlog('E', "flash.fail what=settings why=nvs_open");
         return;
     }
 
@@ -767,7 +854,7 @@ void save_settings(void)
             write_failures++;
     }
     if (write_failures)
-        Serial.printf("[SETST];save;fail;nvs_write;%u\n", write_failures);
+        mlog('E', "flash.fail what=settings why=nvs_write n=%u", write_failures);
 
     //printfdeb("[INIT]...FLASH #entries %i after write\n", (int)preferences.freeEntries());
     preferences.end();
@@ -775,14 +862,29 @@ void save_settings(void)
     //Test only Serial.println("flash save...");
 }
 
-// Saves only the position (node_lat/lon/alt and the hemisphere letters).
+// ALT-QNH wave 6: persists only the altitude key (the GPS altitude store, altStoreDue(), gps_functions.cpp).
+void save_node_alt(void)
+{
+    if (g_flash_load_in_progress)
+    {
+        mlog('E', "flash.fail what=node_alt why=busy");
+        return;
+    }
+
+    preferences.begin("Credentials", false);
+    preferences.putInt("node_alt", meshcom_settings.node_alt);
+    preferences.end();
+}
+
+// Saves only the position (node_lat/lon and the hemisphere letters). The altitude is NOT written here: node_alt
+// is the stored altitude (typed or altStoreDue()), never the live GPS value (ALT-QNH wave 6).
 void save_position(void)
 {
     if (g_flash_load_in_progress)
     {
         // same D1-04 W3 guard as save_settings(): begin() on the open load
         // handle would fail and end() would close it mid-walk
-        Serial.printf("[FLASH]...save_position() REFUSED: init_flash() load still in progress -- NVS not touched\n");
+        mlog('E', "flash.fail what=position why=busy");
         return;
     }
 
@@ -790,7 +892,6 @@ void save_position(void)
 
     preferences.putDouble("node_lat", meshcom_settings.node_lat);
     preferences.putDouble("node_lon", meshcom_settings.node_lon);
-    preferences.putInt("node_alt", meshcom_settings.node_alt);
 
     preferences.putChar("node_lat_c", meshcom_settings.node_lat_c);
     preferences.putChar("node_lon_c", meshcom_settings.node_lon_c);

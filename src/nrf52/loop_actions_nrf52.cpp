@@ -1,7 +1,6 @@
-// D1-10 loop scheduler: nRF52 action/enabled bodies, moved verbatim out of
-// nrf52loop() (src/nrf52/nrf52_main.cpp). See src/loop_scheduler.h for the
-// audit trail and why some of these are duplicated rather than shared with
-// src/esp32/loop_actions_esp32.cpp.
+// D1-10 loop scheduler: nRF52 enabled() gates, heap monitor and battery bodies.
+// The action bodies both platforms share are in src/loop_actions_common.cpp;
+// see src/loop_scheduler.h for the audit trail.
 
 #include <Arduino.h>
 #include <configuration.h>
@@ -9,28 +8,8 @@
 #include "loop_functions.h"
 #include "loop_functions_extern.h"
 #include "batt_functions.h"
-#include "lora_functions.h"
-#define CET_AGE_WITH_CLOCK
-#include "cet_age.h"
-#include "txring_functions.h"
-#include "command_functions.h"
-#if defined(ENABLE_MSGSTORE)
-#include "msgstore_api.h"
-#endif
 #include <printfdeb_functions.h>
-
-#if defined(ENABLE_MCP23017)
-#include "io_functions.h"
-#endif
-#if defined(ENABLE_BMP390)
-#include "bmp390.h"
-#endif
-#if defined(ENABLE_MC811)
-#include "mcu811.h"
-#endif
-#if defined(ENABLE_INA226)
-#include "ina226_functions.h"
-#endif
+#include <mesh_log.h>
 
 // heapMonTimer body reads/writes these, un-static'd in nrf52_main.cpp for
 // this reason (see the comment there).
@@ -47,31 +26,6 @@ bool loopEnabled_retransmit(void)
     // ESP32 -- see loop_scheduler.h).
     return true;
 }
-
-void loopAction_retransmit(void)
-{
-    updateRetransmissionStatus();
-#if defined(ENABLE_MSGSTORE)
-    msgstoreLoop();   // S3: the main radio tick (advisor F1), not the EXTERNAL_RADIO one
-#endif
-    // BP-03 (DJ8MEH-RCA): age out stale BACKGROUND (HEY) ring entries
-    // here, in the main-loop tick -- NOT in getNextTxSlot(), which also
-    // runs on the nRF52 timer task itself (Advisor F1, the critical
-    // finding this fix is named after).
-    txRingAgeBackground(millis(), cetDeviceClock());
-}
-
-// ---- mcp_refresh_timer -------------------------------------------------
-
-#if defined(ENABLE_MCP23017)
-void loopAction_mcpRefresh(void)
-{
-    // get i/o state
-    if(loopMCP23017())
-    {
-    }
-}
-#endif
 
 // ---- heapMonTimer --------------------------------------------------------
 
@@ -98,31 +52,12 @@ void loopAction_heapMon(void)
 
         if (freeHeap < nrf52_heapMinFree) nrf52_heapMinFree = freeHeap;
 
-        Serial.printf("%s;[HEAP];%lu;%lu;%lu;(mon)\n",
-            getTimeString().c_str(),
+        mlog('I', "sys.heap free=%lu min=%lu max_alloc=%lu tag=mon",
             (unsigned long)freeHeap,
             (unsigned long)nrf52_heapMinFree,
             (unsigned long)nrf52_getMaxFreeBlock());
     }
 }
-
-// ---- BMP3TimeWait ----------------------------------------------------
-
-#if defined(ENABLE_BMP390)
-void loopAction_bmp3(void)
-{
-    if(loopBMP390())
-    {
-        meshcom_settings.node_press = getPress3();
-        if(!aht20_found)
-        {
-            meshcom_settings.node_temp = getTemp3();
-        }
-        meshcom_settings.node_press_asl = getPressASL3();
-        meshcom_settings.node_press_alt = getAltitude3();
-    }
-}
-#endif
 
 // ---- MCU811TimeWait ----------------------------------------------------
 
@@ -137,21 +72,6 @@ bool loopEnabled_mcu811(void)
         MCU811TimeWait = millis() - 10000;
 
     return on;
-}
-
-void loopAction_mcu811(void)
-{
-    // read MCU-811 Sensor
-    if(loopMCU811())
-    {
-        meshcom_settings.node_co2 = geteCO2();
-
-        if(wx_shot)
-        {
-            commandAction((char*)"--wx", isPhoneReady, true);
-            wx_shot = false;
-        }
-    }
 }
 #endif
 
@@ -169,18 +89,6 @@ bool loopEnabled_ina226(void)
         INA226TimeWait = millis() - 10000;
 
     return on;
-}
-
-void loopAction_ina226(void)
-{
-    // read INA Sensor
-    if(loopINA226())
-    {
-        meshcom_settings.node_vbus = getvBUS();
-        meshcom_settings.node_vshunt = getvSHUNT();
-        meshcom_settings.node_vcurrent = getvCURRENT();
-        meshcom_settings.node_vpower = getvPOWER();
-    }
 }
 #endif
 

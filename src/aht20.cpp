@@ -1,6 +1,8 @@
 /**************************************************************************
    Tests the getTemperature and getHumidity functions of the aht20 library
  **************************************************************************/
+#include "debug_gate.h"  // DBG_GEN/DBG_BLE/DBG_WX: debug lines compiled out on normal nRF52
+#include <mesh_log.h>
 #include "configuration.h"
 #include "loop_functions_extern.h"
 #include "meshcom_settings.h"
@@ -26,6 +28,7 @@ BSD license, all text above must be included in any redistribution
 
 
 #include <Wire.h>
+#include "i2c_bus.h"
 #include <SPI.h>
 
 #include "aht20.h"
@@ -46,16 +49,16 @@ void setupAHT20(bool bInit)
 		
     #if MC_I2C_NEEDS_BUS_RESET
         Wire.end();
-        Wire.begin(I2C_SDA, I2C_SCL);
+        i2cBusBegin(Wire, I2C_SDA, I2C_SCL, 100000, 50);
     #endif
 
     if (!aht.begin(&Wire))
     {
-        Serial.println("[INIT]...Could not find a valid AHT20 sensor, check wiring");
+        mlog('W', "wx.fail chip=aht20 why=not_found");
         return;
     }
 
-    Serial.printf("[INIT]...AHT20 startet\n");
+    mlog('I', "wx.sensor chip=aht20");
 
     aht20_found = true;
 }
@@ -71,20 +74,20 @@ bool loopAHT20()
 
     #if MC_I2C_NEEDS_BUS_RESET
         Wire.end();
-        Wire.begin(I2C_SDA, I2C_SCL);
+        i2cBusBegin(Wire, I2C_SDA, I2C_SCL, 100000, 50);
     #endif
 
     sensors_event_t humidity, temp;
     
-    aht.getEvent(&humidity, &temp);// populate temp and humidity objects with fresh data
+    if(!aht.getEvent(&humidity, &temp))   // populate temp and humidity objects with fresh data
+        return false;   // concept B.8: failed read, temp is not valid; the caller clears node_temp_ok
 
     fAHT20Temp = temp.temperature + meshcom_settings.node_tempi_off;
     fAHT20Hum = humidity.relative_humidity;
 
-    if(bWXDEBUG)
+    if(DBG_WX)
     {	
-        Serial.printf("Temperature (AHT20): %.1f �C\n", fAHT20Temp);        
-        Serial.printf("Humidity (AHT20): %.1f %%rH\n", fAHT20Hum);
+        mlog('D', "wx.read chip=aht20 t_c=%.1f hum=%.1f", fAHT20Temp, fAHT20Hum);
     }
 
     return true;

@@ -1,13 +1,18 @@
+#include "debug_gate.h"  // DBG_GEN/DBG_BLE/DBG_WX: debug lines compiled out on normal nRF52
+#include <mesh_log.h>
 #include "configuration.h"
 #include "loop_functions.h"
 #include "loop_functions_extern.h"
 #include "gps_functions.h"
+#include "alt_qnh.h"
+#include "sens_range.h"
 
 #if defined (ENABLE_BMX280)
 
 #include <Arduino.h>
 
 #include <Wire.h>
+#include "i2c_bus.h"
 
 #include <BMx280MI.h>
 
@@ -21,16 +26,16 @@ uint8_t bmx_i2c_address = 0;
 unsigned long BMXTimeWait = 0;
 
 float fTemp = 0.0;
+bool fTempOk = false;   // concept B.8: fTemp is a real reading (NaN from the chip -> fallback 0.0, not ok)
 float fPress = 0.0;
 float fHum = 0.0;
 
 float fBaseAltidude = 0;
 float fBasePress = 0;
+static bool fBaseSet = false;   // a base altitude was handed in by bmxBaseSet() (0 m is a real base)
 
 int maxValideCount=0;
 
-const float STANDARD_SEA_LEVEL_PRESSURE = 1013.25;
-const float STANDARD_ALTITUDE = 180.0; // in meters, see note
 
 //class derived from BMx280MI that implements communication via an interface other than native I2C or SPI. 
 class BMx280Wire : public BMx280MI
@@ -57,12 +62,13 @@ class BMx280Wire : public BMx280MI
 		//@return read data (1 byte).
 		uint8_t readRegister(uint8_t reg)
 		{
-			Wire.beginTransmission(address_);
-			Wire.write(reg);
-			Wire.endTransmission(false);
-			Wire.requestFrom(address_, (size_t)(1));
-			
-			return Wire.read();
+			uint8_t v = 0;
+			if (!i2cReadReg(Wire, address_, reg, &v, 1))
+			{
+				io_ok_ = false;
+				return 0;
+			}
+			return v;
 		}
 		
 		//this function can be implemented by derived classes. implementing this function is optional, but readings may be incorrect if 
@@ -77,15 +83,17 @@ class BMx280Wire : public BMx280MI
 
 			uint32_t data = 0L;
 
-			Wire.beginTransmission(address_);
-			Wire.write(reg);
-			Wire.endTransmission(false);
-			Wire.requestFrom(address_, (size_t)(length));
+			uint8_t b[4];
+			if (!i2cReadReg(Wire, address_, reg, b, length))
+			{
+				io_ok_ = false;
+				return 0L;
+			}
 
 			for (uint8_t i = 0; i < length; i++)
 			{
 				data <<= 8;
-				data |= Wire.read();
+				data |= b[i];
 			}
 
 			return data;
@@ -96,14 +104,13 @@ class BMx280Wire : public BMx280MI
 		//@param data data to write to register.
 		void writeRegister(uint8_t reg, uint8_t data)
 		{
-			Wire.beginTransmission(address_);
-			Wire.write(reg);
-			Wire.write(data);
-			Wire.endTransmission();
+			if (!i2cWriteReg(Wire, address_, reg, &data, 1))
+				io_ok_ = false;
 		}
 	
   public:
 		uint8_t address_;		//i2c address of sensor
+		bool io_ok_ = true;		//false once any register access failed since the last clear (LIVE-I2C-01)
 };
 
 //create an BMx280 object using the I2C interface, I2C address 0x01 and IRQ pin number 2
@@ -114,13 +121,11 @@ void setupBMX280(bool bNewStart)
 	if(!bBMPON && !bBMEON)
 		return;
 		
-	if(bWXDEBUG && bDisplayCont)	
-		Serial.printf("bBMPON:%i bBMEON:%i\n", bBMPON, bBMEON);
 
 	// Don't mix BME280 or BMP280 and BME680 they share same addresses
 	if(bBME680ON && (bBMPON || bBMEON))
 	{
-		Serial.println("[INIT]...BME680 and BMx280 can't be used together!");
+		mlog('E', "wx.fail why=conflict chip=bme680");
 		bBMPON=false;
 		bBMEON=false;
 		bmx_found=false;
@@ -131,7 +136,7 @@ void setupBMX280(bool bNewStart)
 	{
 		#if MC_I2C_NEEDS_BUS_RESET
 			Wire.end();
-			Wire.begin(I2C_SDA, I2C_SCL);
+			i2cBusBegin(Wire, I2C_SDA, I2C_SCL, 100000, 50);
 		#else
 			Wire.endTransmission(true);
 		#endif
@@ -147,7 +152,7 @@ void setupBMX280(bool bNewStart)
 		{
 			#if MC_I2C_NEEDS_BUS_RESET
 				Wire.end();
-				Wire.begin(I2C_SDA, I2C_SCL);
+				i2cBusBegin(Wire, I2C_SDA, I2C_SCL, 100000, 50);
 			#else
 				Wire.endTransmission(true);
 			#endif
@@ -167,24 +172,24 @@ void setupBMX280(bool bNewStart)
 
 	bmx280.address_ = bmx_i2c_address;	//initialize the BMx280Wire classes private member address_ to the i2c address provided
 
-    Serial.printf("[INIT]...setupBMX280 - I2C:%02X\n", bmx_i2c_address);
 
 	bmx_found = false;
 
 	fTemp = 0.0;
+	fTempOk = false;
 	fPress = 0.0;
 	fHum = 0.0;
 
 	#if MC_I2C_NEEDS_BUS_RESET
 		Wire.end();
-		Wire.begin(I2C_SDA, I2C_SCL);
+		i2cBusBegin(Wire, I2C_SDA, I2C_SCL, 100000, 50);
 	#endif
 
 	//begin() checks the Interface, reads the sensor ID (to differentiate between BMP280 and BME280)
 	//and reads compensation parameters.
 	if (!bmx280.begin())
 	{
-		Serial.println("[INIT]...begin() failed. check your BMx280 Interface and I2C Address.");
+		mlog('E', "wx.fail chip=bmx280 why=init");
 		return;
 	}
 
@@ -202,9 +207,9 @@ void setupBMX280(bool bNewStart)
 		bmx280.writeOversamplingHumidity(BMx280MI::OSRS_H_x16);
 
 	if(bmx280.isBME280())
-		Serial.printf("[INIT]...BME280 started\n");
+		mlog('I', "wx.sensor chip=bme280 i2c=%02X", bmx_i2c_address);
 	else
-		Serial.printf("[INIT]...BMP280 started\n");
+		mlog('I', "wx.sensor chip=bmp280 i2c=%02X", bmx_i2c_address);
 
 	bmx_is_bme = bmx280.isBME280();
 	bmx_found = true;
@@ -220,19 +225,23 @@ bool loopBMX280(void)
 
 	#if MC_I2C_NEEDS_BUS_RESET
 		Wire.end();
-		Wire.begin(I2C_SDA, I2C_SCL);
+		i2cBusBegin(Wire, I2C_SDA, I2C_SCL, 100000, 50);
 	#endif
 
 	//start a measurement
 	if(bmx_start == 0)
 	{
+		static bool measureFailed = false;
 		if (!bmx280.measure())
 		{
-			if(bWXDEBUG)
-				Serial.println("could not start measurement, is a measurement already running?");
+			// the caller keeps the old values, so this line is the only report: once per failure, each time with --wxdebug
+			if(!measureFailed || DBG_WX)
+				mlog('W', "wx.fail chip=bmx280 why=start");
+			measureFailed = true;
 		}
 		else
 		{
+			measureFailed = false;
 			bmx_start++;
 		}
 
@@ -240,13 +249,27 @@ bool loopBMX280(void)
 	}
 
 	//wait for the measurement to finish
-	if(!bmx280.hasValue())
+	bmx280.io_ok_ = true;
+	bool bmx_has_value = bmx280.hasValue();
+	static bool readFailed = false;
+	if(!bmx280.io_ok_)
+	{
+		// LIVE-I2C-01: a failed bus access fed no real data; keep the previous values, report no fresh reading
+		if(!readFailed || DBG_WX)
+			mlog('W', "wx.fail chip=bmx280 why=read");
+		readFailed = true;
+		bmx_start = 0;
+		return false;
+	}
+	readFailed = false;
+
+	if(!bmx_has_value)
 	{
 		bmx_start++;
 
 		if(bmx_start > 5)
 		{
-			Serial.println("BMX280 vales not valid");
+			mlog('W', "wx.fail chip=bmx280 why=bad_value");
 			bmx_start = 0;
 			return false;
 		}
@@ -254,35 +277,45 @@ bool loopBMX280(void)
 
 	//important: measurement data is read from the sensor in function hasValue() only. 
 	//make sure to call get*() functions only after hasValue() has returned true.
-  	if(isnan(bmx280.getTemperature()))
-		fTemp = 0.0;
-	else
-  		fTemp = bmx280.getTemperature() + meshcom_settings.node_tempi_off;
+	const float rawPress = bmx280.getPressure() / 100.0f;
+	const bool tempOk = sensTempPlausible(bmx280.getTemperature());   // false for NaN too
+	const bool pressOk = sensPressPlausible(rawPress, bmx280.getTemperature(), SENS_BMX_PRESS_MAX_HPA);
 
+	// once per failure, with the raw values
+	static bool rangeFailed = false;
+	if((!tempOk || !pressOk) && !rangeFailed)
+		mlog('W', "wx.fail chip=bmx280 why=bad_value t_c=%.1f press_hpa=%.1f", bmx280.getTemperature(), rawPress);
+	rangeFailed = !tempOk || !pressOk;
 
-  	if(isnan(bmx280.getPressure()))
-		fPress = 0.0;
-	else
-		fPress = bmx280.getPressure() / 100.0;
-
-	if(bWXDEBUG)
+	if(!tempOk)
 	{
-		Serial.print("Pressure (BMX280): "); Serial.println(fPress);
-		//Serial.print("Pressure (64 bit): "); Serial.println(bmx280.getPressure64());
-		Serial.print("Temperature (BMX280): "); Serial.println(fTemp);
+		fTemp = 0.0;
+		fTempOk = false;   // failed read: the 0.0 fallback is not a reading
+	}
+	else
+	{
+		fTemp = bmx280.getTemperature() + meshcom_settings.node_tempi_off;
+		fTempOk = true;
+	}
+
+
+	fPress = pressOk ? rawPress : 0.0f;   // 0 = no reading
+
+	if(DBG_WX)
+	{
+		mlog('D', "wx.read chip=bmx280 press_hpa=%.2f t_c=%.2f", fPress, fTemp);
 	}
 
 	if (bmx280.isBME280())
 	{
-	  	if(isnan(bmx280.getHumidity()))
+	  	if(!tempOk || isnan(bmx280.getHumidity()))   // computed with the temperature of the same measurement
 			fHum = 0.0;
 		else
 			fHum = bmx280.getHumidity();
 
-		if(bWXDEBUG)
+		if(DBG_WX)
 		{
-			Serial.print("Humidity (BMX280): "); 
-			Serial.println(fHum);
+			mlog('D', "wx.read chip=bmx280 hum=%.2f", fHum);
 		}
 	}
 	else
@@ -294,6 +327,11 @@ bool loopBMX280(void)
 float getTemp()
 {
 	return fTemp;
+}
+
+bool getTempOk()
+{
+	return fTempOk;
 }
 
 float getPress()
@@ -312,20 +350,14 @@ float getPressALTf()
 	// FLASH_STRUCT_VERSION kippen und damit die Settings der ganzen Flotte
 	// zuruecksetzen -- und ein alter Druck nach langem Stromlos-Sein waere
 	// schlimmer als gar keiner. fBaseAltidude wird ohnehin binnen eines
-	// 60s-WX-Ticks von baroBaseRelatch() (GPS-Filter-Konvergenz) oder von
-	// getPressASL() (Nodes ohne GPS) gesetzt -- hier wird nur der dazu
-	// passende Druck nachgezogen. --setpress bleibt der manuelle Override.
-	if(fBasePress == 0.0f && fBaseAltidude != 0.0f && fPress != 0.0f)
+	// 60s-WX-Ticks ueber bmxBaseSet() gesetzt -- hier wird nur der dazu
+	// passende Druck nachgezogen. Ohne Basishoehe bleibt die Hoehe 0. --setpress bleibt der manuelle Override.
+	if(fBasePress == 0.0f && fBaseSet && fPress != 0.0f)
 		fBasePress = fPress;
 
-	if(fPress == 0.0 || fBasePress == 0.0)
-		return 0.0f;
-
-	double x=(double)fPress/(double)fBasePress;
-	x=(double)-7990*log(x);
-	x = x + fBaseAltidude;
-
-	return (float)x;
+	// One meaning of /F= on every sensor: altitude anchored to the base pair (baroAltFromBase), 0.0 = no base yet.
+	const float a = baroAltFromBase(fPress, fBasePress, fBaseAltidude);
+	return isfinite(a) ? a : 0.0f;
 }
 
 int getPressALT()
@@ -335,18 +367,21 @@ int getPressALT()
 	return (int)lround(getPressALTf());
 }
 
-float getPressASL(int current_alt)
+// ALT-QNH wave 6b: the only way to set the base altitude (typed value, GPS settle, relatch). The base
+// pressure is cleared so getPressALTf() re-anchors it on the next pressure read, always together.
+void bmxBaseSet(float alt_m)
 {
-	//willbe set with --setpress
-	//fBaseAltidude = (float)meshcom_settings.node_alt;
-	//fBasePress = meshcom_settings.node_press;
-	
-	// 
-	if(fBaseAltidude == 0 && baroBaseLatchAllowed())
-		fBaseAltidude = (float)current_alt;
+	fBaseAltidude = alt_m;
+	fBasePress = 0;
+	fBaseSet = true;
+}
 
-	return fPress / powf(1 - ((0.0065 * fBaseAltidude) /
-        (fTemp + (0.0065 * STANDARD_ALTITUDE) + 273.15)), 5.257); // in hPa
+// Altitude "not set": no base, no barometric altitude (getPressALTf() returns 0.0 until bmxBaseSet() again).
+void bmxBaseClear(void)
+{
+	fBaseAltidude = 0;
+	fBasePress = 0;
+	fBaseSet = false;
 }
 
 #endif

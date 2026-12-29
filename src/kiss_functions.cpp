@@ -28,8 +28,10 @@
 #include "hw_random.h"      // mcRandomFill (hardware TRNG)
 
 #include <loop_functions.h>
+#include "gw_phone_route.h"
 #include <loop_functions_extern.h>
 #include <debugconf.h>
+#include <mesh_log.h>
 
 #include "kiss_ax25.h"
 #include "kiss_frame.h"
@@ -102,8 +104,7 @@ static void ackmapRewrite(struct aprsMessage &m)
 
     s_ackmap[idx].msg_id = 0;   // consume
     if (bLORADEBUG)
-        Serial.printf("[KISS] ack %lu -> %s for %s\n",
-                      (unsigned long)node_nn, s_ackmap[idx].nn, s_ackmap[idx].dst);
+        mlog('D', "kiss.tx kind=ack num=%lu dst=%s text=\"%s\"", (unsigned long)node_nn, s_ackmap[idx].dst, s_ackmap[idx].nn);
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -233,7 +234,7 @@ static bool kissRateGate(uint32_t airtime_ms, uint32_t key)
         {
             s_kissrate_dbg_any = true;
             s_kissrate_dbg_ms = now;
-            Serial.printf("[MC-DBG] [KISS] TX throttled: %s wait=%us\n",
+            mlog('D', "kiss.reject why=%s wait_s=%u",
                           v == KR_INTERVAL ? "interval" : v == KR_BUDGET ? "budget" : v == KR_BUSY ? "busy" : "retry", (unsigned)wait_s);
         }
     }
@@ -261,7 +262,7 @@ static void handleInboundAx25(const uint8_t *f, size_t len)
     if (!bKISSTX)
     {
         if (bLORADEBUG)
-            Serial.println("[KISS] TX frame ignored (--kiss tx off)");
+            mlog('D', "kiss.reject why=tx_off");
         kissTxResult(KISS_TXRES_TXOFF, 0);
         return;
     }
@@ -295,8 +296,7 @@ static void handleInboundAx25(const uint8_t *f, size_t len)
     if (f[p] != 0x03 || f[p + 1] != 0xF0)
     {
         if (bLORADEBUG)
-            Serial.printf("[KISS] TX rejected: ctrl/pid %02X %02X (not UI/0xF0)\n",
-                          f[p], f[p + 1]);
+            mlog('D', "kiss.reject why=ctrl_pid type=%02X%02X", f[p], f[p + 1]);
         kissTxResult(KISS_TXRES_BADFRAME, 0);
         return;
     }
@@ -308,8 +308,7 @@ static void handleInboundAx25(const uint8_t *f, size_t len)
     if (!baseCallMatches(srcCall, meshcom_settings.node_call))
     {
         if (bLORADEBUG)
-            Serial.printf("[KISS] TX rejected: src '%s' != node '%s'\n",
-                          srcCall, meshcom_settings.node_call);
+            mlog('D', "kiss.reject why=bad_src src=%s", srcCall);
         kissTxResult(KISS_TXRES_BADCALL, 0);
         return;
     }
@@ -317,7 +316,7 @@ static void handleInboundAx25(const uint8_t *f, size_t len)
     if (!kissInjectRateOk())
     {
         if (bLORADEBUG)
-            Serial.println("[KISS] TX rejected: inject rate limit");
+            mlog('D', "kiss.reject why=rate_limit");
         kissTxResult(KISS_TXRES_RATELIMIT, 0);
         return;
     }
@@ -379,8 +378,7 @@ static void handleInboundAx25(const uint8_t *f, size_t len)
         if (strlen(addr) > 0 && aprsIsAckRej(text, &ackNum, &isRej))
         {
             if (bLORADEBUG)
-                Serial.printf("[KISS] inject %s as %s -> %s #%u\n",
-                              isRej ? "rej" : "ack", srcCall, addr, ackNum);
+                mlog('D', "kiss.tx kind=%s src=%s dst=%s num=%u", isRej ? "rej" : "ack", srcCall, addr, ackNum);
             id = SendAckMessage(String(addr), ackNum, srcCall);
         }
         else
@@ -390,7 +388,7 @@ static void handleInboundAx25(const uint8_t *f, size_t len)
             else                  snprintf(out, sizeof(out), "::%s", text);
 
             if (bLORADEBUG)
-                Serial.printf("[KISS] inject msg as %s: %s\n", srcCall, out);
+                mlog('D', "kiss.tx kind=msg src=%s text=\"%s\"", srcCall, out);
 
             // BP-09: sendMessage() returns a BpSendResult; the msg_id comes
             // back via the out-param, and only on BP_SEND_OK.
@@ -433,7 +431,7 @@ static void handleInboundAx25(const uint8_t *f, size_t len)
             memcpy(pos, info + skip, pl);
 
             if (bLORADEBUG)
-                Serial.printf("[KISS] inject pos as %s: %s\n", srcCall, pos);
+                mlog('D', "kiss.tx kind=pos src=%s text=\"%s\"", srcCall, pos);
 
 #if KISS_RATE_ENABLE
             const uint32_t rkey = kissRateKey('!', "", pos, "");
@@ -450,7 +448,7 @@ static void handleInboundAx25(const uint8_t *f, size_t len)
     }
     else if (bLORADEBUG)
     {
-        Serial.printf("[KISS] inbound payload type '%c' not supported\n", dt);
+        mlog('D', "kiss.reject why=bad_type type=%c", dt);
     }
 
     kissTxResult(id ? KISS_TXRES_OK : KISS_TXRES_BADFRAME, id);
@@ -502,6 +500,21 @@ void flushKissQueue()
         uint16_t t = decodeAPRS(buf, buflen, m);
         if (t == MSG_TYPE_TEXT || t == MSG_TYPE_POSITION)
         {
+            // D1 (--nopmother): foreign DMs never reach the KISS client. Gated here
+            // (after decode, queueKiss only gets the raw frame); relay/upload happen
+            // before the queue and are untouched. Own = any SSID of the base call, as in the
+            // TX source check (a client sending as N0CALL-7 via node N0CALL-12 keeps its DMs).
+            if (t == MSG_TYPE_TEXT && (meshcom_settings.node_sset3 & 0x8000) &&
+                gwTextIsForeignDmOwn(m.msg_destination_call,
+                                     CheckGroup(m.msg_destination_call) > 0,
+                                     baseCallMatches(m.msg_destination_call, meshcom_settings.node_call),
+                                     baseCallMatches(m.msg_source_call, meshcom_settings.node_call)))
+            {
+                mlog('W', "kiss.skip why=pm_filter src=%s dst=%s",
+                              m.msg_source_call, m.msg_destination_call);
+                continue;
+            }
+
             if (t == MSG_TYPE_TEXT)
                 ackmapRewrite(m);   // node ack-number -> client's original {nn
 
@@ -587,7 +600,7 @@ static void kissDropClient(const char *why)
     s_auth_linelen = 0;
     kissDeframeReset(s_deframe);
     if (why)
-        Serial.printf("[KISS]...%s\n", why);
+        mlog('I', "kiss.state text=\"%s\"", why);
 }
 
 static void kissBeginAuth()
@@ -607,7 +620,6 @@ static void kissBeginAuth()
     s_auth_linelen  = 0;
     s_auth_deadline = millis() + KISS_AUTH_TIMEOUT_MS;
     s_client_state  = KC_AWAIT_AUTH;
-    Serial.println("[KISS]...auth challenge sent");
 }
 
 static void kissServiceAuth()
@@ -639,7 +651,7 @@ static void kissServiceAuth()
                 ::send(s_client_fd, "OK\r\n", 4, MSG_DONTWAIT);
                 s_client_state = KC_READY;
                 kissDeframeReset(s_deframe);
-                Serial.println("[KISS]...client authenticated");
+                mlog('I', "kiss.state to=auth");
             }
             else
             {
@@ -682,7 +694,7 @@ void kissSetup()
     s_listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (s_listen_fd < 0)
     {
-        Serial.println("[KISS]...socket() failed — retry in 30s");
+        mlog('E', "kiss.fail why=socket");
         return;
     }
 
@@ -698,7 +710,7 @@ void kissSetup()
     if (::bind(s_listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
         ::listen(s_listen_fd, 1) < 0)
     {
-        Serial.println("[KISS]...bind/listen failed — retry in 30s");
+        mlog('E', "kiss.fail why=bind");
         ::close(s_listen_fd);
         s_listen_fd = -1;
         return;
@@ -709,7 +721,7 @@ void kissSetup()
 
     s_retry_at = 0;
     s_started  = true;
-    Serial.printf("[KISS]...server started on port %d%s\n", KISS_TCP_PORT,
+    mlog('I', "kiss.state to=up port=%d text=\"%s\"", KISS_TCP_PORT,
                   (bKISSAUTH && s_kiss_password[0]) ? " (auth)" : "");
 }
 
@@ -782,7 +794,7 @@ void kissLoop()
             s_client_fd   = fd;
             s_client_dead = false;
             kissDeframeReset(s_deframe);
-            Serial.printf("[KISS]...client connected (%lu.%lu.%lu.%lu)\n",
+            mlog('I', "kiss.state to=connected ip=%lu.%lu.%lu.%lu",
                           (unsigned long)(cli.sin_addr.s_addr & 0xFF),
                           (unsigned long)((cli.sin_addr.s_addr >> 8) & 0xFF),
                           (unsigned long)((cli.sin_addr.s_addr >> 16) & 0xFF),
@@ -810,7 +822,7 @@ void kissStop()
     for (int i = 0; i < KISS_QUEUE_SLOTS; i++)
         s_queue[i].used.store(false, std::memory_order_relaxed);
     if (s_started)
-        Serial.println("[KISS]...server stopped");
+        mlog('I', "kiss.state to=down");
     s_started = false;
 }
 

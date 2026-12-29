@@ -22,4 +22,8 @@ void esp32EnterDeepSleep();
 // configured (99) or the pin is not pressed (serial/BLE --deepsleep).
 void esp32WaitButtonRelease();
 
+// Shared by esp32EnterDeepSleep() and the light sleep (lowpower_relay.cpp): wait up to 100 ms for
+// the UART0 console TX ring (no-op with USB-CDC on boot).
+void esp32SleepConsoleDrain(void);
+
 #endif

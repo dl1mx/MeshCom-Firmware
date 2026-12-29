@@ -18,6 +18,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#include "phone_gw_core.h"   // HAS_PHONE_GW
+
 // Server chosen by the (re)connect: path is "hamnet" or "inet" (the TM-39
 // [GW];srv values), host the DNS name or literal IP. Both are copied; NULL
 // clears. A new destination forgets the previous receive stamp.
@@ -25,6 +27,10 @@ void gwLinkSetDest(const char *path, const char *host);
 
 // A server frame was received at now_ms (millis()).
 void gwLinkNoteRx(uint32_t now_ms);
+
+// Number of server frames received since boot (counts every gwLinkNoteRx(), survives
+// gwLinkSetDest()). The NAT-reconnect timer (gw_port_rotate.h) re-arms when it changes.
+uint32_t gwLinkRxCount();
 
 // Value text after the "Server: " label, NUL-terminated, truncated to len.
 //   gateway off            -> "off"
@@ -44,6 +50,32 @@ size_t gwLinkFormat(char *buf, size_t len, bool gateway, bool hasIp, uint32_t no
 // router is up, not the ISP (#1324): use this, not hasIp, to decide that the
 // server has a frame (msg_server flag, phone "server reached" ACK).
 bool gwLinkServerAlive(bool gateway, bool hasIp, uint32_t now_ms);
+
+// GWUP-01 announcement (HEY "HG" vs "H"): true iff gateway && ANY server frame
+// was received <= 65 s ago. Unlike gwLinkServerAlive() a reconnect
+// (gwLinkSetDest(), e.g. WiFi reconnect, UDP restart, server switch) does not
+// forget that stamp, and a lost IP address only counts once the frames stop:
+// the announcement changes to "H" after 65 s of server silence, never on the
+// reconnect itself (measured 17.12.2026: an immediate "H", held 5 min by the flap
+// guard, while the server answered within milliseconds). The stamp is dropped
+// once older than 65 s (millis() wrap) and while the gateway is off, so
+// --gateway on announces "HG" only after a frame of the new connection.
+bool gwLinkAnnounceAlive(bool gateway, uint32_t now_ms);
+
+// Gateway over the phone: the relay keeps its own receive stamp. While the phone way is open
+// (STATE 0), gwLinkServerAlive() answers from that stamp whatever hasIp says, and gwLinkFormat() names the phone. A frame
+// over the relay counts for the announcement, but not for the own way (gwLinkRxCount(), "connected" of the own network).
+// host must stay valid while the way is open (NULL = none); closing forgets the stamp.
+#if HAS_PHONE_GW
+void gwLinkPhoneWay(bool open, const char *host);
+void gwLinkPhoneNoteRx(uint32_t now_ms);
+// Server frames over the phone since boot.
+uint32_t gwLinkPhoneRxCount();
+#else
+static inline void gwLinkPhoneWay(bool, const char *) {}
+static inline void gwLinkPhoneNoteRx(uint32_t) {}
+static inline uint32_t gwLinkPhoneRxCount() { return 0; }
+#endif
 
 #if defined(UNIT_TEST)
 void gwLinkResetForTest();

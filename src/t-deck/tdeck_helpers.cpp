@@ -24,11 +24,13 @@
 #include "tdeck_pattern.h"
 #define CET_AGE_WITH_CLOCK
 #include <cet_age.h>
+#include "mesh_log.h"
 
 extern TFT_eSPI tft;
 uint8_t current_brightness_level = 0;
 uint8_t pre_sleep_brightness_level = BRIGHTNESS_STEPS;
 bool tft_is_sleeping = false;
+int keyboard_backlight_sent = -1;
 
 // TD-23: saved day/night backlight level (node_bl_day / node_bl_night / node_bl_auto).
 // s_bl_period is the period whose saved level is active; SYM+B writes into its slot.
@@ -106,7 +108,7 @@ void brightnessLogState(const char *why)
     else
         snprintf(elev, sizeof(elev), "na");
 
-    Serial.printf("[TFT];bl;period;%s;level;%d;auto;%d;mode;%s;elev;%s;day;%d;night;%d;why;%s\n",
+    mlog('I', "disp.backlight to=%s level=%d auto=%d mode=%s elev=%s day=%d night=%d why=%s",
                   brightness_period_name(s_bl_period), (int)brightnessActiveLevel(),
                   meshcom_settings.node_bl_auto ? 1 : 0, brightness_mode_name(brightnessMode()), elev,
                   meshcom_settings.node_bl_day, meshcom_settings.node_bl_night, why);
@@ -222,8 +224,6 @@ void resetBrightness()
  */
 void setBrightness(uint8_t value)
 {
-    if (bDEBUG)
-        Serial.printf("[TDECK]...setBrightness: %d (current: %d)\n", value, current_brightness_level);
 
     if (current_brightness_level == value) {
         // just reset to same level - nothing to do
@@ -237,8 +237,6 @@ void setBrightness(uint8_t value)
 
     if (value == 0)
     {
-        if (bDEBUG)
-            Serial.println("[TDECK]...setBrightness: Turning OFF");
         
         // turn display off
         digitalWrite(TDECK_TFT_BACKLIGHT, 0);
@@ -255,8 +253,6 @@ void setBrightness(uint8_t value)
 
     if (current_brightness_level == 0)
     {
-        if (bDEBUG)
-            Serial.println("[TDECK]...setBrightness: Waking up from 0");
         
         // Ensure other SPI devices are inactive to prevent bus conflict
         digitalWrite(TDECK_SDCARD_CS, HIGH);
@@ -267,8 +263,6 @@ void setBrightness(uint8_t value)
         delay(5); // Allow CS lines to settle
 
         // display off - turn on first
-        if (bDEBUG)
-            Serial.println("[TDECK]...setBrightness: Initializing TFT (Wakeup)");
         
         // Use full init to ensure display is correctly configured and woken up
         tft.init();
@@ -281,6 +275,7 @@ void setBrightness(uint8_t value)
         digitalWrite(TDECK_TFT_BACKLIGHT, 1);
         current_brightness_level = BRIGHTNESS_STEPS;
         tft_is_sleeping = false;
+        lv_obj_invalidate(lv_scr_act());   // repaint everything that changed while the panel slept
         delayMicroseconds(30);
     }
     
@@ -289,8 +284,6 @@ void setBrightness(uint8_t value)
     {
         uint8_t kbl_val = (value >= BRIGHTNESS_STEPS) ? 255 : (value * 16);
 
-        if (bDEBUG)
-            Serial.printf("[TDECK]...setBrightness: Syncing KBL to %d\n", kbl_val);
 
         setKeyboardBacklight(kbl_val); 
     }
@@ -314,10 +307,17 @@ void setBrightness(uint8_t value)
  */
 void setKeyboardBacklight(uint8_t value)
 {
+    keyboard_backlight_sent = value;
     Wire.beginTransmission(0x55);
     Wire.write(0x01);
     Wire.write(value);
-    Wire.endTransmission();
+    uint8_t err = Wire.endTransmission();
+    static bool bLogged = false;   // log once per boot, no retry
+    if (err != 0 && !bLogged)
+    {
+        bLogged = true;
+        mlog('W', "ui.fail what=backlight why=write rc=%u", (unsigned)err);
+    }
 }
 
 /**
@@ -354,7 +354,7 @@ String escape_json(const String &s)
 /**
  * Appends a JSON object to a JSON array file on SD card
  */
-void log_json_to_sd(const char* filename, const String& json_object_str)
+static void log_json_to_sd_locked(const char* filename, const String& json_object_str)
 {
     #ifdef HEAP_TEST
     
@@ -452,4 +452,28 @@ void log_json_to_sd(const char* filename, const String& json_object_str)
     f.close();
 
     #endif
+}
+
+/* LIVE-FU-03: SD shares SPI2 with the TFT (disp_flush() holds xSemaphore).
+ * Bounded take (200 ms) like esp32_audio.cpp; a failed take prints one line
+ * naming the skipped access and returns false. Give on every path with
+ * tdeck_sd_bus_give(). Callers run in LVGL/loop context, never under xSemaphore. */
+bool tdeck_sd_bus_take(const char *what)
+{
+    if(xSemaphore != NULL && xSemaphoreTake(xSemaphore, pdMS_TO_TICKS(200)) == pdTRUE)
+        return true;
+    mlog('W', "sd.fail why=busy text=\"%s\"", what);
+    return false;
+}
+
+void tdeck_sd_bus_give()
+{
+    xSemaphoreGive(xSemaphore);
+}
+
+void log_json_to_sd(const char* filename, const String& json_object_str)
+{
+    if(!tdeck_sd_bus_take(filename)) return;
+    log_json_to_sd_locked(filename, json_object_str);
+    tdeck_sd_bus_give();
 }

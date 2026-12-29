@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <ArduinoJson.h>
+#include "ble_json_frame.h"   // jsonDocFits (LIVE-FU-03)
 
 // TLM-04: the EXTUDP "tele" datagram, built here rather than inline in
 // sendExtern() (extudp_functions.cpp) so the key contract is native-testable
@@ -11,8 +12,10 @@
 // Both shapes carry the same keys with the same physical meaning:
 //   qfe  station pressure in hPa (APRS /P=)
 //   qnh  pressure reduced to mean sea level in hPa (APRS /Q=)
+//   uv   UV index (APRS /S=, "lora" only, key omitted when absent)
 // The "lora" shape additionally carries pressure_alt, the barometric
-// pressure altitude in metres against 1013.25 hPa (APRS /F=). Before TLM-04
+// altitude in metres anchored to the node's base (stored/GPS altitude with the
+// base pressure, same meaning on every sensor; APRS /F=, 0 = no base). Before TLM-04
 // the /F= altitude was written under "qfe", so a relayed BME680 node showed
 // e.g. 191 "hPa" on a dashboard.
 //
@@ -46,11 +49,19 @@ static inline size_t externTeleJsonNode(char *out, size_t out_len,
     ctJson["temp2"] = temp2;
     ctJson["hum"] = hum;
     ctJson["qfe"] = qfe;
-    ctJson["qnh"] = qnh;
+    if(qnh > 0.0f) // 0 = QNH unknown: key omitted
+        ctJson["qnh"] = qnh;
     ctJson["gas"] = gas;
     ctJson["co2"] = co2;
     if(din != nullptr && din[0] != 0)
         ctJson["din"] = din;
+
+    static bool warned = false;
+    if(!jsonDocFits(ctJson, out_len, "extern_tele_node", warned))
+    {
+        out[0] = 0;
+        return 0;
+    }
 
     return serializeJson(ctJson, out, out_len);
 }
@@ -62,7 +73,7 @@ static inline size_t externTeleJsonLora(char *out, size_t out_len,
                                         float qfe, float qnh,
                                         int pressure_alt,
                                         float gas, float co2,
-                                        const char *din)
+                                        const char *din, float uv = -1.0f)
 {
     if(out == nullptr || out_len == 0)
         return 0;
@@ -77,12 +88,22 @@ static inline size_t externTeleJsonLora(char *out, size_t out_len,
     ctJson["temp2"] = temp2;
     ctJson["hum"] = hum;
     ctJson["qfe"] = qfe;
-    ctJson["qnh"] = qnh;
+    if(qnh > 0.0f) // 0 = QNH unknown: key omitted
+        ctJson["qnh"] = qnh;
     ctJson["pressure_alt"] = pressure_alt;
     ctJson["gas"] = gas;
     ctJson["co2"] = co2;
     if(din != nullptr && din[0] != 0)
         ctJson["din"] = din;
+    if(uv >= 0.0f)   // /S= UV index (POS-CFG-01 wave 3); the key is omitted when the frame had none
+        ctJson["uv"] = uv;
+
+    static bool warned = false;
+    if(!jsonDocFits(ctJson, out_len, "extern_tele_lora", warned))
+    {
+        out[0] = 0;
+        return 0;
+    }
 
     return serializeJson(ctJson, out, out_len);
 }

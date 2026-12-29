@@ -1,6 +1,10 @@
+#include "debug_gate.h"  // DBG_GEN/DBG_BLE/DBG_WX: debug lines compiled out on normal nRF52
+#include <mesh_log.h>
 #include "configuration.h"
 #include "loop_functions.h"
 #include "loop_functions_extern.h"
+#include "alt_qnh.h"
+#include "sens_range.h"
 
 #if defined (ENABLE_BMP390)
 
@@ -26,6 +30,7 @@ BSD license, all text above must be included in any redistribution
 unsigned long BMP3TimeWait = 0;
 
 #include <Wire.h>
+#include "i2c_bus.h"
 #include <SPI.h>
 #include <Adafruit_Sensor.h>
 #include "Adafruit_BMP3XX.h"
@@ -35,14 +40,16 @@ unsigned long BMP3TimeWait = 0;
 //#define BMP_MOSI 11
 //#define BMP_CS 10
 
-#define SEALEVELPRESSURE_HPA (1013.25)
-#define STANDARD_ALTITUDE (180.0) // in meters, see note
-
 Adafruit_BMP3XX bmp;
 
 double dTemp = 0.0;
 double dPress = 0.0;
-float fAltidude = 0;
+// ALT-QNH wave 6b rework: /F= is the barometric altitude anchored to a base (same as BMx280/BME680), never an
+// altitude against 1013.25 hPa. The base is set by bmp390BaseSet() (baroBaseRelatch()); the base pressure is the
+// first reading after it.
+static float fBaseAlt390 = 0.0f;
+static float fBasePress390 = 0.0f;
+static bool fBaseSet390 = false;
 
 void setupBMP390(bool bInit)
 {
@@ -54,12 +61,12 @@ void setupBMP390(bool bInit)
 		
     #if MC_I2C_NEEDS_BUS_RESET
         Wire.end();
-        Wire.begin(I2C_SDA, I2C_SCL);
+        i2cBusBegin(Wire, I2C_SDA, I2C_SCL, 100000, 50);
     #endif
 
     if (!bmp.begin_I2C(0x77, &Wire))
     {
-        Serial.println("[INIT]...Could not find a valid BMP3 sensor, check wiring");
+        mlog('W', "wx.fail chip=bmp390 why=not_found");
         return;
     }
 
@@ -69,7 +76,7 @@ void setupBMP390(bool bInit)
     bmp.setIIRFilterCoeff(BMP3_IIR_FILTER_COEFF_3);
     bmp.setOutputDataRate(BMP3_ODR_50_HZ);
 
-    Serial.printf("[INIT]...BMP390 startet\n");
+    mlog('I', "wx.sensor chip=bmp390");
 
     bmp3_found = true;
 }
@@ -84,36 +91,35 @@ bool loopBMP390()
 
     #if MC_I2C_NEEDS_BUS_RESET
         Wire.end();
-        Wire.begin(I2C_SDA, I2C_SCL);
+        i2cBusBegin(Wire, I2C_SDA, I2C_SCL, 100000, 50);
     #endif
 
+    static bool readFailed = false;
     if (!bmp.performReading())
     {
-        if(bWXDEBUG)
-            Serial.println("Failed to perform reading BMP390");
+        // the caller keeps the old values, so this line is the only report: once per failure, each time with --wxdebug
+        if(!readFailed || DBG_WX)
+            mlog('W', "wx.fail chip=bmp390 why=read");
+        readFailed = true;
 
         return false;
     }
+    readFailed = false;
 
-    dTemp = bmp.temperature + meshcom_settings.node_tempi_off;
-    dPress = bmp.pressure / 100.0;
-    fAltidude = bmp.readAltitude(SEALEVELPRESSURE_HPA);
+    // a value outside the sensor's range is no reading; the callers test isfinite() and > 0
+    const bool tempOk = sensTempPlausible((float)bmp.temperature);
+    const bool pressOk = sensPressPlausible((float)(bmp.pressure / 100.0), (float)bmp.temperature, SENS_BMP390_PRESS_MAX_HPA);
+    static bool rangeFailed = false;
+    if((!tempOk || !pressOk) && !rangeFailed)
+        mlog('W', "wx.fail chip=bmp390 why=bad_value t_c=%.1f press_hpa=%.1f", bmp.temperature, bmp.pressure / 100.0);
+    rangeFailed = !tempOk || !pressOk;
 
-    if(bWXDEBUG)
+    dTemp = tempOk ? bmp.temperature + meshcom_settings.node_tempi_off : (double)NAN;
+    dPress = pressOk ? bmp.pressure / 100.0 : 0.0;
+
+    if(DBG_WX)
     {	
-        Serial.print("Temperature (390) = ");
-        Serial.print(dTemp);
-        Serial.println(" °C");
-
-        Serial.print("Pressure (390) = ");
-        Serial.print(dPress);
-        Serial.println(" hPa");
-
-        Serial.print("Approx. Altitude (390) = ");
-        Serial.print(fAltidude);
-        Serial.println(" m");
-
-        Serial.println();
+        mlog('D', "wx.read chip=bmp390 t_c=%.2f press_hpa=%.2f alt_m=%.2f", dTemp, dPress, getPressALT3f());
     }
 
     return true;
@@ -129,15 +135,33 @@ double getPress3()
 	return dPress;
 }
 
-float getAltitude3()
+// Barometric altitude against the base pair; 0.0 = no base yet (the page decides what to show).
+float getPressALT3f()
 {
-	return fAltidude;
+    if (fBasePress390 == 0.0f && fBaseSet390 && dPress > 0.0)
+        fBasePress390 = (float)dPress;
+
+    const float a = baroAltFromBase((float)dPress, fBasePress390, fBaseAlt390);
+    return isfinite(a) ? a : 0.0f;
 }
 
-double getPressASL3()
+int getPressALT3()
 {
-	return dPress / powf(1 - ((0.0065 * fAltidude) /
-        (dTemp + (0.0065 * STANDARD_ALTITUDE) + 273.15)), 5.257); // in hPa
+    return (int)lroundf(getPressALT3f());
+}
+
+void bmp390BaseSet(float alt_m)
+{
+    fBaseAlt390 = alt_m;
+    fBasePress390 = 0.0f;
+    fBaseSet390 = true;
+}
+
+void bmp390BaseClear(void)
+{
+    fBaseAlt390 = 0.0f;
+    fBasePress390 = 0.0f;
+    fBaseSet390 = false;
 }
 
 #endif

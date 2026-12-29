@@ -5,6 +5,9 @@
 #include "ui.h"
 #include "ui_port.h"
 #include "t5-src/assets.h"
+#include "fw_expiry_runtime.h"   // IDEE-08 firmware-age banner
+#include "meshcom_settings.h"    // node_wifion
+#include "mesh_log.h"
 
 /* clang-format off */
 
@@ -278,6 +281,20 @@ static lv_obj_t *menu_screen2;
 // taskbar
 static lv_obj_t *menu_taskbar = NULL;
 static lv_obj_t *menu_taskbar_time = NULL;
+static lv_obj_t *menu_taskbar_fw = NULL;   // IDEE-08: firmware expired / expires soon
+static void menu_taskbar_fw_refresh(void)
+{
+    if(menu_taskbar_fw == NULL)
+        return;
+    const char *t = fwExpiryBannerText();
+    if(t != NULL)
+    {
+        lv_label_set_text(menu_taskbar_fw, t);
+        lv_obj_clear_flag(menu_taskbar_fw, LV_OBJ_FLAG_HIDDEN);
+    }
+    else
+        lv_obj_add_flag(menu_taskbar_fw, LV_OBJ_FLAG_HIDDEN);
+}
 static lv_obj_t *menu_taskbar_charge = NULL;
 static lv_obj_t *menu_taskbar_battery = NULL;
 static lv_obj_t *menu_taskbar_battery_percent = NULL;
@@ -308,7 +325,6 @@ static void menu_get_gesture_dir(int dir)
         }
     }   
 
-    Serial.printf("[gesture] curr=%d, sum=%d, dir=%d\n", page_curr, page_num, dir);
 
     if(page_curr == 1) {
         lv_obj_clear_flag(menu_screen2, LV_OBJ_FLAG_HIDDEN);
@@ -398,6 +414,13 @@ static void create0(lv_obj_t *parent)
     lv_obj_set_style_border_width(menu_taskbar_time, 0, 0);
     lv_obj_set_style_text_font(menu_taskbar_time, &Font_Mono_Bold_25, LV_PART_MAIN);
     lv_obj_align(menu_taskbar_time, LV_ALIGN_LEFT_MID, 20, 0);
+
+    menu_taskbar_fw = lv_label_create(menu_taskbar);
+    lv_obj_set_style_border_width(menu_taskbar_fw, 0, 0);
+    lv_label_set_long_mode(menu_taskbar_fw, LV_LABEL_LONG_CLIP);
+    lv_obj_set_width(menu_taskbar_fw, 200);
+    lv_obj_align(menu_taskbar_fw, LV_ALIGN_CENTER, 0, 0);
+    menu_taskbar_fw_refresh();
 
     lv_obj_t *status_parent = lv_obj_create(menu_taskbar);
     lv_obj_set_size(status_parent, lv_pct(80)-4, status_bar_height-10);
@@ -557,6 +580,7 @@ static void entry0(void) {
     uint8_t h, m, s;
     ui_clock_get_time(&h, &m, &s);
     lv_label_set_text_fmt(menu_taskbar_time, "%02d:%02d", h, m);
+    menu_taskbar_fw_refresh();
 
     lv_label_set_text_fmt(menu_taskbar_battery, "%s", ui_battert_27220_get_percent_level());
 
@@ -798,6 +822,13 @@ static scr_lifecycle_t screen2 = {
     .destroy = destroy2,
 };
 #endif
+// T5-TEST-TX-01: leaving a test screen puts the node back on receive, or it stays deaf until the next restart.
+static void lora_test_leave(void)
+{
+    if(ui_lora_get_mode() != LORA_MODE_RECV)
+        ui_lora_set_mode(LORA_MODE_RECV);
+    ui_lora_recv_resume();
+}
 // --------------------- screen 2.1 --------------------- Auto Send
 #if 1
 static lv_obj_t *scr2_1_cont;
@@ -943,6 +974,7 @@ static void exit2_1(void)
         lv_timer_del(scr2_1_timer);
         scr2_1_timer = NULL;
     }
+    lora_test_leave();
 }
 static void destroy2_1(void) { }
 
@@ -1196,6 +1228,7 @@ static void entry2_2(void)
 }
 static void exit2_2(void) 
 {
+    lora_test_leave();
     ui_refresh_set_mode(scr_refresh_mode);
 }
 static void destroy2_2(void) { }
@@ -1854,34 +1887,35 @@ static void wifi_config_event_handler(lv_event_t *e)
     ui_refresh_set_mode(UI_REFRESH_MODE_FAST);
 
     if(ui_wifi_get_status()){
-        Serial.println(" WiFi is connected do not need to configure WiFi.");
         return;
     }
 
     if (smartConfigStart) {
-        Serial.println("[wifi config] Config Stop");
+        mlog('I', "wifi.smartconfig what=stop");
         if (wifi_timer) {
             lv_timer_del(wifi_timer);
             wifi_timer = NULL;
         }
         WiFi.stopSmartConfig();
-        Serial.println("return smart Config has Start;");
         smartConfigStart = false;
+        return;
+    }
+    if (!meshcom_settings.node_wifion) {   // WIFI-OFF-01: SmartConfig would switch the radio on
+        mlog('W', "ui.reject what=wifi_setup why=no_wifi");
         return;
     }
     WiFi.disconnect();
     smartConfigStart = true;
     WiFi.beginSmartConfig();
-    Serial.println("[wifi config] Config Start");
+    mlog('I', "wifi.smartconfig what=start");
     lv_label_set_text(wifi_st_lab, "Wifi Config ...");
     
     wifi_timer = lv_timer_create([](lv_timer_t *t) {
         bool      destory = false;
         wifi_timer_counter++;
         if (wifi_timer_counter > wifi_connnect_timeout && !WiFi.isConnected()) {
-            Serial.println("Connect timeout!");
             destory = true;
-            Serial.println("[wifi config] Time Out");
+            mlog('I', "wifi.smartconfig what=timeout");
         } else {
             switch (step)
             {
@@ -1896,9 +1930,7 @@ static void wifi_config_event_handler(lv_event_t *e)
             step &= 0x3;
         }
         if (WiFi.isConnected()) {
-            Serial.println("WiFi has connected!");
-            Serial.printf("SSID:%s\r\n", WiFi.SSID().c_str());
-            Serial.printf("PSW:%s\r\n", WiFi.psk().c_str());
+            mlog('I', "wifi.smartconfig what=ssid ssid=\"%s\"", WiFi.SSID().c_str());
 
             // if(strcmp(wifi_ssid, WiFi.SSID().c_str()) == 0) {
             //     Serial.printf("SSID == CURR SSID\r\n");
@@ -1919,7 +1951,7 @@ static void wifi_config_event_handler(lv_event_t *e)
             destory   = true;
             String IP = WiFi.localIP().toString();
             ui_wifi_set_status(true);
-            Serial.println("[wifi config] WiFi has connected!");
+            mlog('I', "wifi.smartconfig what=connected");
 
             lv_label_set_text(wifi_st_lab, (ui_wifi_get_status() == true ? "Wifi Connect" : "Wifi Disconnect"));
             
@@ -2572,6 +2604,7 @@ void menu_taskbar_update_timer_cb(lv_timer_t *t)
     
     if(sec % 10 == 0)
     {
+        menu_taskbar_fw_refresh();
         ui_clock_get_time(&h, &m, &s);
         finish = ui_battery_27220_get_charge_finish();
         percent = ui_battery_27220_get_percent();

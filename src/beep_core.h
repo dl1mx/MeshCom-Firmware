@@ -15,15 +15,29 @@
 #define BEEP_ALARM_DEFAULT_MS 60000u
 #define BEEP_CALL_LEN         10
 #define BEEP_ID_RING          8
+#define BEEP_MELODIES         3       // selectable 1..N; 0 = the built-in tone of each kind
 
 struct BeepStep { uint16_t hz; uint16_t ms; };   // hz 0 = silence
 
 // Output change of one pass: change == false means "leave the output as it is".
 struct BeepOut { bool change; uint16_t hz; };
 
+// One code byte per step: an index into kBeepSteps (flash), or BEEP_CODE_CUSTOM = the single
+// BeepStep `custom` held in the sequence (the --beeptest tone). Zero-initialised = empty.
+#define BEEP_CODE_CUSTOM      0xFF
+
+static const BeepStep kBeepSteps[] = {
+    { 3400, 30 }, { 3400, 50 }, { 3400, 100 }, { 3400, 120 }, { 3400, 150 }, { 3400, 200 },
+    { 0, 50 }, { 0, 100 }, { 0, 400 }, { 0, BEEP_ALARM_DM_PAUSE_MS },
+    { 3000, 200 }, { 2600, 150 },
+};
+#define BEEP_NSTEPS (sizeof(kBeepSteps) / sizeof(kBeepSteps[0]))
+
 struct BeepSeq
 {
-    BeepStep step[BEEP_MAX_STEPS];
+    uint8_t  code[BEEP_MAX_STEPS];
+    BeepStep custom;      // valid while has_custom
+    bool     has_custom;
     uint8_t  n;
     uint8_t  i;
     bool     run;
@@ -41,6 +55,7 @@ struct BeepAlarm
     uint32_t      start_ms;
     uint32_t      timeout_ms;
     char          call[BEEP_CALL_LEN];
+    uint8_t       melody;     // 0 = built-in cycle of the kind
 };
 
 struct BeepCore { BeepSeq seq; BeepAlarm alarm; };
@@ -49,15 +64,30 @@ struct BeepIdRing { uint32_t ids[BEEP_ID_RING]; uint8_t head; uint8_t count; };
 
 // ---- sequencer ---------------------------------------------------------------------------
 
-inline void beepSeqClear(BeepSeq &s) { s.n = 0; }
+inline void beepSeqClear(BeepSeq &s) { s.n = 0; s.has_custom = false; }
+
+inline BeepStep beepSeqStep(const BeepSeq &s, uint8_t i)
+{
+    return s.code[i] == BEEP_CODE_CUSTOM ? s.custom : kBeepSteps[s.code[i]];
+}
 
 inline void beepSeqAdd(BeepSeq &s, uint16_t hz, uint16_t ms)
 {
     if(s.n < BEEP_MAX_STEPS)
     {
-        s.step[s.n].hz = hz;
-        s.step[s.n].ms = ms;
-        s.n++;
+        uint8_t c = BEEP_CODE_CUSTOM;
+        for(uint8_t k = 0; k < BEEP_NSTEPS; k++)
+            if(kBeepSteps[k].hz == hz && kBeepSteps[k].ms == ms) { c = k; break; }
+        if(c == BEEP_CODE_CUSTOM)
+        {
+            // One custom slot: a second, different pair is dropped rather than played wrong.
+            if(s.has_custom && (s.custom.hz != hz || s.custom.ms != ms))
+                return;
+            s.custom.hz = hz;
+            s.custom.ms = ms;
+            s.has_custom = true;
+        }
+        s.code[s.n++] = c;
     }
 }
 
@@ -69,9 +99,10 @@ inline BeepOut beepSeqBegin(BeepSeq &s, uint32_t now)
     s.i = 0;
     s.run = true;
     s.start = now;
-    s.dur = s.step[0].ms;
+    BeepStep st = beepSeqStep(s, 0);
+    s.dur = st.ms;
     o.change = true;
-    o.hz = s.step[0].hz;
+    o.hz = st.hz;
     return o;
 }
 
@@ -90,12 +121,14 @@ inline BeepOut beepSeqTick(BeepSeq &s, uint32_t now)
     {
         s.run = false;
         s.n = 0;
+        s.has_custom = false;
         o.hz = 0;
         return o;
     }
     s.start = now;
-    s.dur = s.step[s.i].ms;
-    o.hz = s.step[s.i].hz;
+    BeepStep st = beepSeqStep(s, s.i);
+    s.dur = st.ms;
+    o.hz = st.hz;
     return o;
 }
 
@@ -182,9 +215,42 @@ inline void beepAppendEmcCycle(BeepSeq &s)
     beepSeqAdd(s, 0, 400);
 }
 
-// DM: Morse of the sender, then a silent pause. Emergency: see beepAppendEmcCycle.
-inline void beepBuildAlarmCycle(BeepSeq &s, BeepAlarmKind kind, const char *call)
+// Own melodies, at most 1.5 s each. Every pair must be listed in kBeepSteps (one byte per step).
+static const BeepStep kBeepMelodyRise[] = {                 // three notes upwards
+    { 2600, 150 }, { 0, 50 }, { 3000, 200 }, { 0, 50 }, { 3400, 200 } };
+static const BeepStep kBeepMelodyKnock[] = {                // two knocks, then two notes downwards
+    { 3400, 50 }, { 0, 50 }, { 3400, 50 }, { 0, 100 }, { 3000, 200 }, { 0, 50 }, { 2600, 150 } };
+static const BeepStep kBeepMelodySwing[] = {                // high and low, twice
+    { 3400, 100 }, { 0, 50 }, { 2600, 150 }, { 0, 50 }, { 3400, 100 }, { 0, 50 }, { 2600, 150 } };
+
+inline bool beepMelodyValid(uint8_t melody) { return melody >= 1 && melody <= BEEP_MELODIES; }
+
+// Appended, the sequence is not cleared. An unknown number appends nothing.
+inline void beepAppendMelody(BeepSeq &s, uint8_t melody)
 {
+    static const struct { const BeepStep *step; uint8_t n; } list[BEEP_MELODIES] = {
+        { kBeepMelodyRise,  (uint8_t)(sizeof(kBeepMelodyRise) / sizeof(BeepStep)) },
+        { kBeepMelodyKnock, (uint8_t)(sizeof(kBeepMelodyKnock) / sizeof(BeepStep)) },
+        { kBeepMelodySwing, (uint8_t)(sizeof(kBeepMelodySwing) / sizeof(BeepStep)) },
+    };
+    if(!beepMelodyValid(melody))
+        return;
+    for(uint8_t k = 0; k < list[melody - 1].n; k++)
+        beepSeqAdd(s, list[melody - 1].step[k].hz, list[melody - 1].step[k].ms);
+}
+
+inline void beepBuildMelody(BeepSeq &s, uint8_t melody) { beepSeqClear(s); beepAppendMelody(s, melody); }
+
+// DM: Morse of the sender, then a silent pause. Emergency: see beepAppendEmcCycle.
+// A melody replaces the tones, the pause of the kind stays.
+inline void beepBuildAlarmCycle(BeepSeq &s, BeepAlarmKind kind, const char *call, uint8_t melody = 0)
+{
+    if(beepMelodyValid(melody))
+    {
+        beepBuildMelody(s, melody);
+        beepSeqAdd(s, 0, (kind == BEEP_ALARM_EMC) ? 400 : BEEP_ALARM_DM_PAUSE_MS);
+        return;
+    }
     if(kind == BEEP_ALARM_EMC)
     {
         beepSeqClear(s);
@@ -196,23 +262,47 @@ inline void beepBuildAlarmCycle(BeepSeq &s, BeepAlarmKind kind, const char *call
 }
 
 // --beep test: one DM cycle with the own call, then one emergency cycle; no timeout, no alarm state.
-// Appended straight to s: no second BeepSeq (~524 B) on the nRF52 loop stack.
+// Appended straight to s: no second BeepSeq (144 B) on the nRF52 loop stack.
 inline void beepBuildTest(BeepSeq &s, const char *call)
 {
     beepBuildAlarmCycle(s, BEEP_ALARM_DM, call);
     beepAppendEmcCycle(s);
 }
 
+// --beep test with the configured melodies: DM signal, group melody (only if one is set), alarm cycle.
+// All 0 gives the same steps as beepBuildTest().
+inline void beepBuildTestConfigured(BeepSeq &s, const char *call, uint8_t mel_dm, uint8_t mel_group, uint8_t mel_alarm)
+{
+    if(beepMelodyValid(mel_dm))
+        beepBuildMelody(s, mel_dm);
+    else
+        beepBuildMorse(s, call);
+    beepSeqAdd(s, 0, BEEP_ALARM_DM_PAUSE_MS);
+    if(beepMelodyValid(mel_group))
+    {
+        beepAppendMelody(s, mel_group);
+        beepSeqAdd(s, 0, 400);
+    }
+    if(beepMelodyValid(mel_alarm))
+    {
+        beepAppendMelody(s, mel_alarm);
+        beepSeqAdd(s, 0, 400);
+    }
+    else
+        beepAppendEmcCycle(s);
+}
+
 // ---- core: single tones and alarm --------------------------------------------------------
 
 inline bool beepAlarmActive(const BeepCore &c) { return c.alarm.kind != BEEP_ALARM_NONE; }
 
-inline uint16_t beepCurrentHz(const BeepCore &c) { return c.seq.run ? c.seq.step[c.seq.i].hz : (uint16_t)0; }
+inline uint16_t beepCurrentHz(const BeepCore &c) { return c.seq.run ? beepSeqStep(c.seq, c.seq.i).hz : (uint16_t)0; }
 
 // A single tone is ignored while another sequence runs and while an alarm is active (T114
 // behaviour plus V9). SLEEP is the exception: it drops whatever runs and ends an alarm.
 // The caller builds nothing: BEEP_PAT_MORSE takes the callsign, the others ignore `call`.
-inline BeepOut beepCorePlay(BeepCore &c, BeepPattern p, const char *call, uint32_t now)
+// `melody` replaces the built-in tone of BEEP_PAT_GROUP and BEEP_PAT_MORSE (the DM tone) only.
+inline BeepOut beepCorePlay(BeepCore &c, BeepPattern p, const char *call, uint32_t now, uint8_t melody = 0)
 {
     BeepOut none = { false, 0 };
 
@@ -223,6 +313,12 @@ inline BeepOut beepCorePlay(BeepCore &c, BeepPattern p, const char *call, uint32
     }
     else if(c.seq.run || beepAlarmActive(c))
         return none;
+
+    if((p == BEEP_PAT_GROUP || p == BEEP_PAT_MORSE) && beepMelodyValid(melody))
+    {
+        beepBuildMelody(c.seq, melody);
+        return beepSeqBegin(c.seq, now);
+    }
 
     switch(p)
     {
@@ -264,7 +360,8 @@ inline void beepAlarmSetCall(BeepAlarm &a, const char *call)
 // Starts or refreshes an alarm. Every trigger restarts the timeout. Emergency replaces a DM
 // alarm at once; a DM never replaces an emergency alarm; a new DM sender replaces the Morse
 // call from the next cycle on. An alarm preempts a running single tone.
-inline BeepOut beepAlarmTrigger(BeepCore &c, BeepAlarmKind kind, const char *call, uint32_t timeout_ms, uint32_t now)
+inline BeepOut beepAlarmTrigger(BeepCore &c, BeepAlarmKind kind, const char *call, uint32_t timeout_ms, uint32_t now,
+                                uint8_t melody = 0)
 {
     BeepOut none = { false, 0 };
     if(kind == BEEP_ALARM_NONE)
@@ -279,12 +376,14 @@ inline BeepOut beepAlarmTrigger(BeepCore &c, BeepAlarmKind kind, const char *cal
     if(c.alarm.kind == BEEP_ALARM_DM && kind == BEEP_ALARM_DM)
     {
         beepAlarmSetCall(c.alarm, call);              // next cycle uses the new sender
+        c.alarm.melody = melody;
         return none;
     }
 
     c.alarm.kind = kind;                              // new alarm, or EMC over DM
     beepAlarmSetCall(c.alarm, call);
-    beepBuildAlarmCycle(c.seq, kind, c.alarm.call);
+    c.alarm.melody = melody;
+    beepBuildAlarmCycle(c.seq, kind, c.alarm.call, melody);
     return beepSeqBegin(c.seq, now);
 }
 
@@ -296,6 +395,12 @@ inline bool beepAlarmClear(BeepCore &c)
     if(was)
         c.seq.run = false;
     return was;
+}
+
+// --beep dm off ends a running DM alarm; an emergency alarm stays. True when one was ended.
+inline bool beepAlarmClearDm(BeepCore &c)
+{
+    return c.alarm.kind == BEEP_ALARM_DM && beepAlarmClear(c);
 }
 
 inline BeepOut beepCoreTick(BeepCore &c, uint32_t now)
@@ -314,7 +419,7 @@ inline BeepOut beepCoreTick(BeepCore &c, uint32_t now)
     BeepOut o = beepSeqTick(c.seq, now);
     if(!c.seq.run)                                    // cycle over: same cycle again
     {
-        beepBuildAlarmCycle(c.seq, c.alarm.kind, c.alarm.call);
+        beepBuildAlarmCycle(c.seq, c.alarm.kind, c.alarm.call, c.alarm.melody);
         BeepOut b = beepSeqBegin(c.seq, now);
         if(b.change)
             return b;
@@ -342,9 +447,11 @@ inline void beepIdRingPush(BeepIdRing &r, uint32_t id)
 
 // group_no is the result of CheckGroup() (0 = no group). The emergency group (emgrp > 0) is
 // the only group that alarms. An alarm kind whose msg_id is in the ring is dropped (K3);
-// msg_id 0 is never deduplicated. `ring` may be NULL.
+// msg_id 0 is never deduplicated. `ring` may be NULL. dm_on off silences DMs, alarm included;
+// group_on off silences group tones, not the emergency alarm.
 inline BeepKind beepClassify(const char *dest, const char *src, const char *own_call, uint32_t group_no,
-                             uint32_t emgrp, uint32_t msg_id, bool alarm_on, BeepIdRing *ring)
+                             uint32_t emgrp, uint32_t msg_id, bool alarm_on, BeepIdRing *ring,
+                             bool dm_on = true, bool group_on = true)
 {
     bool own = (own_call != NULL && own_call[0] != 0);
 
@@ -353,11 +460,11 @@ inline BeepKind beepClassify(const char *dest, const char *src, const char *own_
 
     BeepKind k;
     if(own && dest != NULL && strcmp(dest, own_call) == 0)
-        k = alarm_on ? BEEP_K_DM_ALARM : BEEP_K_DM;
+        k = !dm_on ? BEEP_K_NONE : alarm_on ? BEEP_K_DM_ALARM : BEEP_K_DM;
     else if(group_no > 0 && emgrp > 0 && group_no == emgrp)
-        k = alarm_on ? BEEP_K_EMC_ALARM : BEEP_K_GROUP;
+        k = alarm_on ? BEEP_K_EMC_ALARM : group_on ? BEEP_K_GROUP : BEEP_K_NONE;
     else if(group_no > 0)
-        k = BEEP_K_GROUP;
+        k = group_on ? BEEP_K_GROUP : BEEP_K_NONE;
     else
         k = BEEP_K_MSG;
 
